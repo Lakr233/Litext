@@ -14,8 +14,7 @@ import Foundation
         /// Draws the laid-out text. Subclasses may draw extra content before or after
         /// calling `super`; skipping `super` draws no text.
         override open func draw(_ rect: CGRect) {
-            guard canDrawTextLayout else { return }
-            guard let context = UIGraphicsGetCurrentContext() else { return }
+            guard canDrawTextLayout, let context = UIGraphicsGetCurrentContext() else { return }
             UIGraphicsPushContext(context)
             textLayout.draw(in: context, visibleRect: rect)
             UIGraphicsPopContext()
@@ -30,8 +29,7 @@ import Foundation
         /// calling `super`; skipping `super` draws no text.
         override open func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
-            guard canDrawTextLayout else { return }
-            guard let context = NSGraphicsContext.current?.cgContext else { return }
+            guard canDrawTextLayout, let context = NSGraphicsContext.current?.cgContext else { return }
             textLayout.draw(in: context, visibleRect: dirtyRect)
         }
 

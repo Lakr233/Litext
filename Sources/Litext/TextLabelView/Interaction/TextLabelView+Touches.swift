@@ -287,11 +287,13 @@
                 super.touchesCancelled(touches, with: event)
                 return
             }
-            NSObject.cancelPreviousPerformRequests(
-                withTarget: self,
-                selector: #selector(performContinuousStateReset),
-                object: nil,
-            )
+            if interactionState.hasPendingContinuousStateReset {
+                NSObject.cancelPreviousPerformRequests(
+                    withTarget: self,
+                    selector: #selector(performContinuousStateReset),
+                    object: nil,
+                )
+            }
             performContinuousStateReset()
             deactivateHighlightRegion()
         }
@@ -571,13 +573,13 @@
     extension TextLabelView {
         func isPointerDevice(touch: UITouch) -> Bool {
             #if targetEnvironment(macCatalyst)
-                return true // Mac Catalyst is always a pointer device
+                true // Mac Catalyst is always a pointer device
             #else
                 switch touch.type {
                 case .indirectPointer, .pencil:
-                    return true
+                    true
                 default:
-                    return false
+                    false
                 }
             #endif
         }

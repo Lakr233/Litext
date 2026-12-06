@@ -46,30 +46,28 @@ struct ShowcaseDocumentView: View {
     #endif
 
     var body: some View {
-        Group {
-            ScrollView {
-                TextLabel(attributedString: document)
-                    .selectable(theme.isSelectable)
-                    .selectionBackgroundColor(theme.selectionColor)
-                    .onTapLink(recordLinkTap)
-                    .onSelectionChange(recordSelection)
-                    .accessibilityIdentifier("demo.document")
-                    .frame(maxWidth: 720, alignment: .leading)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-                    .padding(.bottom, 32)
+        ScrollView {
+            TextLabel(attributedString: document)
+                .selectable(theme.isSelectable)
+                .selectionBackgroundColor(theme.selectionColor)
+                .onTapLink(recordLinkTap)
+                .onSelectionChange(recordSelection)
+                .accessibilityIdentifier("demo.document")
+                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
+        }
+        #if !os(tvOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                settingsButton
             }
-            #if !os(tvOS)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    settingsButton
-                }
-            }
-            #endif
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                statusBar
-            }
+        }
+        #endif
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            statusBar
         }
         .onChange(of: theme) { _, newTheme in
             document = ShowcaseDocument.make(theme: newTheme)
@@ -84,7 +82,6 @@ struct ShowcaseDocumentView: View {
     // MARK: - Settings
 
     #if !os(tvOS)
-        @ViewBuilder
         private var settingsButton: some View {
             Button {
                 showSettings.toggle()

@@ -20,9 +20,16 @@ import QuartzCore
         @objc func clearSelection() {
             if let selectionGroup {
                 selectionGroup.clearSelection()
-            } else {
-                selectionRange = nil
+                updateSelectionLayer()
+                return
             }
+            if hasIdleSelectionUI {
+                #if canImport(UIKit) && !os(tvOS) && !os(watchOS)
+                    hideSelectionMenuController()
+                #endif
+                return
+            }
+            selectionRange = nil
             updateSelectionLayer()
         }
 

@@ -26,9 +26,22 @@ private final class OpenAttachmentOverride: TextLabel.Attachment {
 #if !os(watchOS)
     @MainActor
     private final class OpenTextLabelViewOverride: TextLabelView {
+        var setTextLayoutCallCount = 0
+        var setPreparedLayoutCallCount = 0
+
         override var isSelectable: Bool {
             get { super.isSelectable }
             set { super.isSelectable = newValue }
+        }
+
+        override func setTextLayout(_ layout: TextLabel.Layout) {
+            setTextLayoutCallCount += 1
+            super.setTextLayout(layout)
+        }
+
+        override func setPreparedLayout(_ prepared: TextLabel.PreparedLayout) {
+            setPreparedLayoutCallCount += 1
+            super.setPreparedLayout(prepared)
         }
     }
 
@@ -140,6 +153,24 @@ private final class OpenAttachmentOverride: TextLabel.Attachment {
         let label = OpenTextLabelViewOverride()
         label.isSelectable = true
         #expect(label.isSelectable)
+
+        let prepared = TextLabel.PreparedLayout.prepare(
+            attributedString: NSAttributedString(string: "Prepared public API"),
+            fittingWidth: 200,
+        )
+        #expect(prepared.measuredWidth == 200)
+        #expect(prepared.measuredSize != nil)
+
+        let layoutFromPrepared = TextLabel.Layout(prepared: prepared)
+        let adoptedFromLayout = TextLabel.Layout(attributedString: prepared.attributedString)
+        adoptedFromLayout.adoptTypesetting(from: layoutFromPrepared)
+        let adoptedFromPrepared = TextLabel.Layout(attributedString: prepared.attributedString)
+        adoptedFromPrepared.adoptPreparedLayout(prepared)
+
+        label.setPreparedLayout(prepared)
+        #expect(label.setPreparedLayoutCallCount == 1)
+        label.setTextLayout(layoutFromPrepared)
+        #expect(label.setTextLayoutCallCount == 1)
     #endif
 }
 

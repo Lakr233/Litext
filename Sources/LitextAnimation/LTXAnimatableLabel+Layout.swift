@@ -82,6 +82,10 @@ import Litext
             guard !visible.isNull, !visible.isEmpty else { return }
 
             let region = label?.animationRegion ?? .null
+            guard !region.isNull else {
+                super.draw(in: context, visibleRect: visible)
+                return
+            }
             let excluded = region.intersection(clipBox)
             guard !excluded.isNull, !excluded.isEmpty else {
                 super.draw(in: context, visibleRect: visible)

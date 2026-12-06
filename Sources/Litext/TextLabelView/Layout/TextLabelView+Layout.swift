@@ -124,11 +124,22 @@ import QuartzCore
             }
 
             #if !os(visionOS)
-                /// Lays the text out again, since dynamic colors and the display scale may
-                /// have changed. Overrides must call `super`.
+                /// Follows display scale and appearance changes on systems before iOS 17 and
+                /// tvOS 17, which have no trait change registration. Overrides must call `super`.
                 override open func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
                     super.traitCollectionDidChange(previousTraitCollection)
-                    invalidateTextLayout()
+                    if #available(iOS 17.0, tvOS 17.0, *) {
+                        return
+                    }
+                    guard let previousTraitCollection else {
+                        invalidateTextLayout(invalidatesIntrinsicSize: false)
+                        return
+                    }
+                    if previousTraitCollection.displayScale != traitCollection.displayScale {
+                        invalidateTextLayout(invalidatesIntrinsicSize: true)
+                    } else if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+                        setNeedsTextDisplay()
+                    }
                 }
             #endif
 

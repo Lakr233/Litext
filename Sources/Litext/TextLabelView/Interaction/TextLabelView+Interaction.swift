@@ -60,11 +60,14 @@ import Foundation
         }
 
         func scheduleContinuousStateReset() {
-            NSObject.cancelPreviousPerformRequests(
-                withTarget: self,
-                selector: #selector(performContinuousStateReset),
-                object: nil,
-            )
+            if interactionState.hasPendingContinuousStateReset {
+                NSObject.cancelPreviousPerformRequests(
+                    withTarget: self,
+                    selector: #selector(performContinuousStateReset),
+                    object: nil,
+                )
+            }
+            interactionState.hasPendingContinuousStateReset = true
             perform(
                 #selector(performContinuousStateReset),
                 with: nil,
@@ -73,6 +76,7 @@ import Foundation
         }
 
         @objc func performContinuousStateReset() {
+            interactionState.hasPendingContinuousStateReset = false
             interactionState.clickCount = 1
             interactionState.lastClickTime = 0
         }

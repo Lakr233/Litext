@@ -19,11 +19,12 @@ extension TextLabel.Layout {
     /// would make every rebuilt string differ from the one before it, and a
     /// streamed document would lose `reuseTypesetting(from:)` at its first
     /// replacement character.
-    private static var replacementRunDelegates: [ReplacementMetrics: CTRunDelegate] = [:]
-    private static let replacementRunDelegateLimit = 64
+    private nonisolated static let replacementRunDelegatesLock = NSLock()
+    private nonisolated(unsafe) static var replacementRunDelegates: [ReplacementMetrics: CTRunDelegate] = [:]
+    private nonisolated static let replacementRunDelegateLimit = 64
 
-    private static let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
-    private static let runDelegateKey = NSAttributedString.Key(kCTRunDelegateAttributeName as String)
+    private nonisolated static let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+    private nonisolated static let runDelegateKey = NSAttributedString.Key(kCTRunDelegateAttributeName as String)
 
     /// `string` as CoreText typesets it: every object replacement character that
     /// carries no run delegate, and that its font does not already show as an empty,
@@ -40,7 +41,7 @@ extension TextLabel.Layout {
     ///
     /// - Important: Performance-sensitive. Runs once per layout. Text without a
     ///   replacement character costs one search for it.
-    static func typesettingString(for string: NSAttributedString) -> NSAttributedString {
+    nonisolated static func typesettingString(for string: NSAttributedString) -> NSAttributedString {
         let text = string.string as NSString
         let replacement = TextLabel.Attachment.replacementText
         var found = text.range(of: replacement, options: .literal)
@@ -77,7 +78,7 @@ extension TextLabel.Layout {
 
     /// The font CoreText typesets a run with: `value`, its font attribute, when that
     /// is a font, or Helvetica at 12 points, CoreText's default.
-    private static func font(_ value: Any?) -> CTFont {
+    private nonisolated static func font(_ value: Any?) -> CTFont {
         if let value, CFGetTypeID(value as CFTypeRef) == CTFontGetTypeID() {
             return value as! CTFont
         }
@@ -85,21 +86,24 @@ extension TextLabel.Layout {
     }
 
     /// Whether `font` maps the replacement character to a glyph that takes no width.
-    private static func showsReplacementAsEmpty(_ font: CTFont) -> Bool {
+    private nonisolated static func showsReplacementAsEmpty(_ font: CTFont) -> Bool {
         var character: UniChar = 0xFFFC
         var glyph: CGGlyph = 0
         guard CTFontGetGlyphsForCharacters(font, &character, &glyph, 1) else { return false }
         return CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, nil, 1) == 0
     }
 
-    private static func replacementRunDelegate(for font: CTFont) -> CTRunDelegate? {
+    private nonisolated static func replacementRunDelegate(for font: CTFont) -> CTRunDelegate? {
         let ascent = CTFontGetAscent(font)
         let descent = CTFontGetDescent(font)
         guard ascent.isFinite, descent.isFinite, descent >= 0, ascent + descent >= 0 else { return nil }
         let key = ReplacementMetrics(ascent: ascent, descent: descent)
+        replacementRunDelegatesLock.lock()
         if let delegate = replacementRunDelegates[key] {
+            replacementRunDelegatesLock.unlock()
             return delegate
         }
+        replacementRunDelegatesLock.unlock()
 
         let metrics = TextLabel.Attachment.RunMetrics()
         metrics.size = CGSize(width: 0, height: ascent + descent)
@@ -112,6 +116,11 @@ extension TextLabel.Layout {
         }
         // Strings already typeset keep their delegates alive; the cache only saves
         // making new ones.
+        replacementRunDelegatesLock.lock()
+        defer { replacementRunDelegatesLock.unlock() }
+        if let existing = replacementRunDelegates[key] {
+            return existing
+        }
         if replacementRunDelegates.count >= replacementRunDelegateLimit {
             replacementRunDelegates.removeAll()
         }

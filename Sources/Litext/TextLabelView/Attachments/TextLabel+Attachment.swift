@@ -20,7 +20,7 @@ extension TextLabel {
     @MainActor
     open class Attachment {
         /// The object replacement character an attachment occupies in the string.
-        public static let replacementText = "\u{FFFC}"
+        public nonisolated static let replacementText = "\u{FFFC}"
 
         /// The size CoreText reserves for this attachment.
         ///
@@ -49,7 +49,7 @@ extension TextLabel {
 
         /// Holds the metrics CoreText reads. The run delegate retains this box instead of the
         /// attachment, so the attachment and its view are released when the caller drops them.
-        private let runMetrics = RunMetrics()
+        nonisolated let runMetrics = RunMetrics()
         private var cachedRunDelegate: CTRunDelegate?
 
         #if !os(watchOS)

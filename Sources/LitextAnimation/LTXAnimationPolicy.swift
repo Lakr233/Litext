@@ -16,8 +16,70 @@ import Litext
     /// whether to animate, and passes the same value to the animator when it does.
     @MainActor
     public struct LTXAnimationContext {
+        /// Defers computing `LTXTextChange` and reading the platform's reduced-motion
+        /// setting until a policy or animator actually inspects them, so policies that
+        /// decline immediately pay none of that cost.
+        @MainActor
+        private final class LazyValues {
+            private let previousText: NSAttributedString
+            private let currentText: NSAttributedString
+            private var reducedMotionProvider: (@MainActor () -> Bool)?
+            private var computedChange: LTXTextChange?
+            private var computedReducedMotion: Bool?
+
+            init(
+                previousText: NSAttributedString,
+                currentText: NSAttributedString,
+                reducedMotionProvider: @escaping @MainActor () -> Bool,
+            ) {
+                self.previousText = previousText
+                self.currentText = currentText
+                self.reducedMotionProvider = reducedMotionProvider
+            }
+
+            var change: LTXTextChange {
+                if let computedChange {
+                    return computedChange
+                }
+                let value = LTXTextChange(from: previousText, to: currentText)
+                computedChange = value
+                return value
+            }
+
+            var prefersReducedMotion: Bool {
+                if let computedReducedMotion {
+                    return computedReducedMotion
+                }
+                let value = reducedMotionProvider?() ?? false
+                computedReducedMotion = value
+                reducedMotionProvider = nil
+                return value
+            }
+
+            func resolveReducedMotion() {
+                if computedReducedMotion == nil {
+                    computedReducedMotion = reducedMotionProvider?() ?? false
+                }
+                reducedMotionProvider = nil
+            }
+        }
+
+        private enum Storage {
+            case eager(change: LTXTextChange, prefersReducedMotion: Bool)
+            case lazy(LazyValues)
+        }
+
+        private let storage: Storage
+
         /// The difference between the previous and the new text.
-        public let change: LTXTextChange
+        public var change: LTXTextChange {
+            switch storage {
+            case let .eager(change, _):
+                change
+            case let .lazy(values):
+                values.change
+            }
+        }
 
         /// The label's `animationIdentity` when it showed the previous text.
         public let previousIdentity: AnyHashable?
@@ -45,7 +107,14 @@ import Litext
         /// Whether the person using the device asked for reduced motion, read when the change
         /// happened. The default policy still animates; an animator reads this to tone its
         /// effect down, to a plain fade for example.
-        public let prefersReducedMotion: Bool
+        public var prefersReducedMotion: Bool {
+            switch storage {
+            case let .eager(_, prefersReducedMotion):
+                prefersReducedMotion
+            case let .lazy(values):
+                values.prefersReducedMotion
+            }
+        }
 
         /// Whether the label was still animating earlier text when this change arrived.
         public let wasAnimating: Bool
@@ -61,15 +130,48 @@ import Litext
             prefersReducedMotion: Bool,
             wasAnimating: Bool,
         ) {
-            self.change = change
+            storage = .eager(change: change, prefersReducedMotion: prefersReducedMotion)
             self.previousIdentity = previousIdentity
             self.identity = identity
             self.previousLayout = previousLayout
             self.layout = layout
             self.isInWindow = isInWindow
             self.areAnimationsEnabled = areAnimationsEnabled
-            self.prefersReducedMotion = prefersReducedMotion
             self.wasAnimating = wasAnimating
+        }
+
+        init(
+            previousText: NSAttributedString,
+            currentText: NSAttributedString,
+            previousIdentity: AnyHashable?,
+            identity: AnyHashable?,
+            previousLayout: TextLabel.Layout,
+            layout: TextLabel.Layout,
+            isInWindow: Bool,
+            areAnimationsEnabled: Bool,
+            prefersReducedMotion: @escaping @MainActor () -> Bool,
+            wasAnimating: Bool,
+        ) {
+            storage = .lazy(LazyValues(
+                previousText: previousText,
+                currentText: currentText,
+                reducedMotionProvider: prefersReducedMotion,
+            ))
+            self.previousIdentity = previousIdentity
+            self.identity = identity
+            self.previousLayout = previousLayout
+            self.layout = layout
+            self.isInWindow = isInWindow
+            self.areAnimationsEnabled = areAnimationsEnabled
+            self.wasAnimating = wasAnimating
+        }
+
+        /// Snapshots `prefersReducedMotion` at the time of the change before handing the
+        /// context to an animator that may inspect it later.
+        func resolveReducedMotion() {
+            if case let .lazy(values) = storage {
+                values.resolveReducedMotion()
+            }
         }
 
         /// Whether the label now shows different content than before, as when a reused

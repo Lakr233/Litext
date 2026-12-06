@@ -208,6 +208,11 @@
             guard let backing = layer as? TextLabelBackingLayer else { return }
             let height = bounds.height
             let shouldTile = tiledDrawing.map { height.isFinite && height > $0.threshold } ?? false
+            if !shouldTile, !backing.isTiled,
+               tileLookLayer == nil, tileScrollObservations.isEmpty, tileLayers.isEmpty
+            {
+                return
+            }
             if shouldTile != backing.isTiled {
                 backing.isTiled = shouldTile
                 if shouldTile {

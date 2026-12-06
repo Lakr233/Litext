@@ -29,10 +29,7 @@ import Foundation
         /// Handles ⌘C and ⌘A while the label is first responder, for hosts without
         /// an Edit menu.
         override open func performKeyEquivalent(with event: NSEvent) -> Bool {
-            guard window?.firstResponder === self else {
-                return super.performKeyEquivalent(with: event)
-            }
-            guard event.modifierFlags.contains(.command) else {
+            guard window?.firstResponder === self, event.modifierFlags.contains(.command) else {
                 return super.performKeyEquivalent(with: event)
             }
             let key = event.charactersIgnoringModifiers
@@ -101,10 +98,8 @@ import Foundation
                 if let index = characterIndexAtPoint(location) {
                     selectWordAtIndex(index)
                 }
-            } else {
-                if let index = characterIndexAtPoint(location) {
-                    selectLineAtIndex(index)
-                }
+            } else if let index = characterIndexAtPoint(location) {
+                selectLineAtIndex(index)
             }
         }
 
@@ -294,8 +289,7 @@ import Foundation
         }
 
         private func applyCursor(_ cursor: NSCursor?) {
-            guard let cursor else { return }
-            guard Self.appliedCursor !== cursor else { return }
+            guard let cursor, Self.appliedCursor !== cursor else { return }
             Self.appliedCursor = cursor
             cursor.set()
         }

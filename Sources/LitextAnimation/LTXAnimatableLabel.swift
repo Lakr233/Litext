@@ -121,6 +121,38 @@ import QuartzCore
             finishAnimations()
         }
 
+        /// Sets the text from a pre-built `TextLabel.Layout`, reusing its immutable CoreText
+        /// typesetting caches while keeping this label's own `LTXAnimatableTextLayout`.
+        ///
+        /// Passing `false` skips the policy, shows the final text at once and finishes any
+        /// animation in flight. Passing `true` consults ``animationPolicy`` as usual.
+        open func setTextLayout(_ layout: TextLabel.Layout, animated: Bool) {
+            guard !animated else {
+                setTextLayout(layout)
+                return
+            }
+            isAssigningWithoutAnimation = true
+            setTextLayout(layout)
+            isAssigningWithoutAnimation = false
+            finishAnimations()
+        }
+
+        /// Sets the text from a `TextLabel.PreparedLayout` computed ahead of time (for example
+        /// off the main thread), adopting its CoreText typesetting caches without re-typesetting.
+        ///
+        /// Passing `false` skips the policy, shows the final text at once and finishes any
+        /// animation in flight. Passing `true` consults ``animationPolicy`` as usual.
+        open func setPreparedLayout(_ prepared: TextLabel.PreparedLayout, animated: Bool) {
+            guard !animated else {
+                setPreparedLayout(prepared)
+                return
+            }
+            isAssigningWithoutAnimation = true
+            setPreparedLayout(prepared)
+            isAssigningWithoutAnimation = false
+            finishAnimations()
+        }
+
         /// Ends every animation in flight at once and shows the final text. Calls the
         /// animator's `finish()` and releases the display link.
         open func finishAnimations() {
@@ -197,24 +229,36 @@ import QuartzCore
             let previousIdentity = identityOfDisplayedText
             identityOfDisplayedText = animationIdentity
             // An equal string keeps its layout; nothing changed on screen.
-            guard textLayout !== previousLayout, let animator else { return }
-            guard !isAssigningWithoutAnimation else { return }
+            guard textLayout !== previousLayout, let animator, !isAssigningWithoutAnimation else { return }
+
+            let isInWindow = window != nil
+            let areAnimationsEnabled = Self.platformAllowsAnimations
+            // Fast path for the default policy: avoid building a context or diffing the
+            // text when window, animation state or identity already rules out animating.
+            if animationPolicy is LTXDefaultAnimationPolicy,
+               !isInWindow || !areAnimationsEnabled || previousIdentity != animationIdentity
+            {
+                finishAnimations()
+                return
+            }
 
             let context = LTXAnimationContext(
-                change: LTXTextChange(from: previousText, to: attributedText),
+                previousText: previousText,
+                currentText: attributedText,
                 previousIdentity: previousIdentity,
                 identity: animationIdentity,
                 previousLayout: previousLayout,
                 layout: textLayout,
-                isInWindow: window != nil,
-                areAnimationsEnabled: Self.platformAllowsAnimations,
-                prefersReducedMotion: prefersReducedMotion,
+                isInWindow: isInWindow,
+                areAnimationsEnabled: areAnimationsEnabled,
+                prefersReducedMotion: { [weak self] in self?.prefersReducedMotion ?? false },
                 wasAnimating: isAnimating,
             )
             guard animationPolicy.shouldAnimate(context) else {
                 finishAnimations()
                 return
             }
+            context.resolveReducedMotion()
             let time = clock()
             currentTime = time
             animator.animateChange(context, at: time)
