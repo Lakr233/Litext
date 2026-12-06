@@ -24,8 +24,7 @@
         }
 
         public func pointerInteraction(_: UIPointerInteraction, styleFor _: UIPointerRegion) -> UIPointerStyle? {
-            guard isSelectable else { return nil }
-            guard parentViewController?.presentedViewController == nil else { return nil }
+            guard isSelectable, parentViewController?.presentedViewController == nil else { return nil }
             return UIPointerStyle(shape: .verticalBeam(length: 1), constrainedAxes: [])
         }
     }

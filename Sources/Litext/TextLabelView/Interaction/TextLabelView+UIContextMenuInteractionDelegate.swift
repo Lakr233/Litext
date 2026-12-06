@@ -30,8 +30,7 @@
                 }
             #else
                 DispatchQueue.main.async {
-                    guard self.isSelectable else { return }
-                    guard self.selectionContains(location) else { return }
+                    guard self.isSelectable, self.selectionContains(location) else { return }
                     self.showSelectionMenuController()
                 }
                 return nil
