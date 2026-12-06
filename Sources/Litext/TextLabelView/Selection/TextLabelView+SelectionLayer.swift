@@ -21,7 +21,31 @@ import QuartzCore
         /// A layout pass passes `false`. Presenting the menu attaches an interaction and
         /// shows UI, and the deduplication notification makes every other label clear its
         /// selection; neither may happen while the host is still laying this view out.
+        /// Whether this label currently has no selection and no active selection UI state
+        /// (layers, handles, gestures, loupe, or system display) to tear down.
+        var hasIdleSelectionUI: Bool {
+            guard selectionGroup == nil,
+                  selectionRange == nil,
+                  selectionLayer == nil
+            else { return false }
+            #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(watchOS)
+                guard selectionHandleStart.isHidden,
+                      selectionHandleEnd.isHidden,
+                      !interactionState.isDraggingSelectionHandle,
+                      selectionHandleGrabGesture?.window == nil,
+                      selectionDismissGesture?.window == nil
+                else { return false }
+                #if !os(visionOS)
+                    guard selectionLoupe == nil, systemSelectionDisplayStorage == nil else { return false }
+                #endif
+            #endif
+            return true
+        }
+
         func updateSelectionLayer(presentsMenu: Bool = true) {
+            if !presentsMenu, hasIdleSelectionUI {
+                return
+            }
             #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(watchOS) && !os(visionOS)
                 if updateSystemSelectionDisplay(presentsMenu: presentsMenu) {
                     return

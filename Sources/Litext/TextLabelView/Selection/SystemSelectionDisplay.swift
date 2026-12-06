@@ -73,8 +73,10 @@
         /// UIKit's highlight view exposes geometry, but no exact fill-color API.
         var usesSystemSelectionDisplay: Bool {
             guard #available(iOS 17.0, *) else { return false }
-            let members = selectionGroup?.labels ?? [self]
-            return members.allSatisfy { $0.selectionBackgroundColor == nil }
+            if let group = selectionGroup {
+                return group.labels.allSatisfy { $0.selectionBackgroundColor == nil }
+            }
+            return selectionBackgroundColor == nil
         }
 
         @available(iOS 17.0, *)

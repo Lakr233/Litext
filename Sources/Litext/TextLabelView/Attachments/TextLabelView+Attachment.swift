@@ -13,6 +13,7 @@ import Foundation
         }
 
         func updateAttachmentViews() {
+            guard !highlightRegions.isEmpty || !attachmentViews.isEmpty else { return }
             var newAttachmentViews: Set<PlatformView> = []
 
             for highlightRegion in highlightRegions {

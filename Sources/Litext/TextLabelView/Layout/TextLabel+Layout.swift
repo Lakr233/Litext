@@ -93,7 +93,27 @@ private struct LineHit {
     var origin: CGPoint
 }
 
-private struct FrameFill {
+/// Immutable highlight region geometry extracted in a `FrameFill`'s own coordinate space
+/// (before shifting `y` by `anchorHeight - fill.pathSize.height`).
+private struct HighlightRegionTemplate: @unchecked Sendable {
+    let kind: TextLabel.HighlightRegion.Kind
+    let attributes: [NSAttributedString.Key: Any]
+    let stringRange: NSRange
+    let rects: [CGRect]
+}
+
+private struct CachedHighlightTemplates: @unchecked Sendable {
+    let containerWidth: CGFloat
+    let templates: [HighlightRegionTemplate]
+}
+
+/// Shared per-`FrameFill` cache populated either during background preparation (before the
+/// `PreparedLayout` is published) or on the main actor.
+private final class HighlightTemplateCache: @unchecked Sendable {
+    var entry: CachedHighlightTemplates?
+}
+
+private struct FrameFill: @unchecked Sendable {
     var lines: [CTLine]
     var lineOrigins: [CGPoint]
     var lineMetrics: [LineMetrics]
@@ -103,12 +123,18 @@ private struct FrameFill {
     /// wide breaks none of these lines.
     var unbrokenWidth: CGFloat
     var isComplete: Bool
+    /// Whether any non-final line broke without a hard line break character.
+    var hasSoftWrap: Bool = false
+    /// Whether the line boxes descend in order (preserved under vertical origin shifts).
+    var lineBoxesAreOrdered: Bool = true
     /// For each line, the typesetting pass that made it.
     var linePasses: [Int] = []
     /// The length of the string each pass in `linePasses` typeset. A line keeps that
     /// whole string alive, so a fill whose lines come from many passes holds more
     /// text than it shows.
     var passLengths: [Int: Int] = [:]
+    /// Cached highlight region templates in this fill's coordinate space.
+    var highlightCache = HighlightTemplateCache()
 }
 
 /// The lines one typesetting pass laid out, placed after the lines before its anchor.
@@ -132,7 +158,7 @@ private struct TypesettingSource {
 }
 
 /// The metrics an attachment's run delegate reported when its text was typeset.
-private struct AttachmentMetrics: Equatable {
+private struct AttachmentMetrics: Equatable, Sendable {
     var location: Int
     var size: CGSize
     var descent: CGFloat?
@@ -271,6 +297,7 @@ extension TextLabel {
         /// What the layout of the previous string typeset; see `reuseTypesetting(from:)`.
         private var typesettingSource: TypesettingSource?
         private var attachmentMetrics: [AttachmentMetrics] = []
+        private var hasAttachmentAttribute = false
         /// The fill the current lines came from, before its origins were moved into the
         /// container.
         private var adoptedFill: FrameFill?
@@ -280,6 +307,11 @@ extension TextLabel {
         var retainedTextLength: Int {
             adoptedFill?.passLengths.values.reduce(0, +) ?? 0
         }
+
+        /// Scoped source used when `TextLabelView` creates a layout through
+        /// `makeTextLayout(_:)` from a pre-built layout or `PreparedLayout`.
+        static var cloningSource: TextLabel.Layout?
+        static var preparedSource: TextLabel.PreparedLayout?
 
         private var lines: [CTLine]?
         private var lineOrigins: [CGPoint]?
@@ -306,9 +338,36 @@ extension TextLabel {
         private(set) var generation: Int
         private static var lastGeneration = 0
 
-        private lazy var hasLineDrawingActions: Bool = attributedStringHasLineDrawingActions()
-        private lazy var hasHighlightAttributes: Bool = attributedStringHasHighlightAttributes()
-        private lazy var usesFrameDerivedMeasurement: Bool = frameDerivedMeasurementIsSafe()
+        private var _hasLineDrawingActions: Bool?
+        private var hasLineDrawingActions: Bool {
+            if let cached = _hasLineDrawingActions {
+                return cached
+            }
+            let value = Self.attributedStringHasLineDrawingActions(attributedString)
+            _hasLineDrawingActions = value
+            return value
+        }
+
+        private var _hasHighlightAttributes: Bool?
+        private var hasHighlightAttributes: Bool {
+            if let cached = _hasHighlightAttributes {
+                return cached
+            }
+            let value = hasAttachmentAttribute
+                || Self.containsAttribute(.link, in: attributedString) { _ in true }
+            _hasHighlightAttributes = value
+            return value
+        }
+
+        private var _usesFrameDerivedMeasurement: Bool?
+        private var usesFrameDerivedMeasurement: Bool {
+            if let cached = _usesFrameDerivedMeasurement {
+                return cached
+            }
+            let value = Self.frameDerivedMeasurementIsSafe(in: attributedString)
+            _usesFrameDerivedMeasurement = value
+            return value
+        }
 
         /// Hosts that probe several candidate widths — self-sizing cells, multi-pass
         /// constraint solving, split-view drags — alternate between a few sizes, so a
@@ -318,33 +377,41 @@ extension TextLabel {
         /// CoreText positions lines from the top of the layout path, so an
         /// unconstrained measurement only needs a path comfortably taller than any
         /// real container while keeping line origins in a precise double range.
-        private static let maxLayoutDimension: CGFloat = 1_000_000
+        private nonisolated static let maxLayoutDimension: CGFloat = 1_000_000
 
         /// The tallest path the final layout grows to. Text taller than
         /// `maxLayoutDimension` (about 50,000 lines of body text) is common in long
         /// documents and would lose every line past that height, so the final
         /// layout allows far more while staying in a precise double range.
-        private static let maxLayoutHeight: CGFloat = 100_000_000
+        private nonisolated static let maxLayoutHeight: CGFloat = 100_000_000
 
-        /// Attributes that produce highlight regions, in the order a run's regions
-        /// are added: a run carrying both a link and an attachment yields the link
-        /// region first.
-        private static let highlightAttributes: [(
-            key: NSAttributedString.Key,
-            runKey: CFString,
-            kind: TextLabel.HighlightRegion.Kind,
-        )] = [
-            (.link, NSAttributedString.Key.link.rawValue as CFString, .link),
-            (
-                .litextAttachment,
-                NSAttributedString.Key.litextAttachment.rawValue as CFString,
-                .attachment,
-            ),
-        ]
-        private static let highlightRunKeys = highlightAttributes.map(\.runKey)
+        private nonisolated(unsafe) static let linkRunKey = NSAttributedString.Key.link.rawValue as CFString
+        private nonisolated(unsafe) static let attachmentRunKey = NSAttributedString.Key.litextAttachment.rawValue as CFString
         private static let lineDrawingRunKey = NSAttributedString.Key.litextLineDrawingAction.rawValue as CFString
 
         public init(attributedString: NSAttributedString) {
+            if let source = Self.cloningSource, source.attributedString === attributedString {
+                self.attributedString = source.attributedString
+                typesetString = source.typesetString
+                containerSize = .zero
+                _highlightRegions = [:]
+                generation = Self.makeGeneration()
+                hasAttachmentAttribute = source.hasAttachmentAttribute
+                super.init()
+                adoptImmutableTypesetting(from: source)
+                return
+            }
+            if let prepared = Self.preparedSource, prepared.attributedString === attributedString {
+                self.attributedString = prepared.attributedString
+                typesetString = prepared.typesetString
+                containerSize = .zero
+                _highlightRegions = [:]
+                generation = Self.makeGeneration()
+                hasAttachmentAttribute = prepared.hasAttachmentAttribute
+                super.init()
+                adoptImmutableTypesetting(from: prepared)
+                return
+            }
             // The framesetter works from its own snapshot of the string, and CTRun
             // ranges index that snapshot. Keeping the caller's (possibly mutable)
             // object would let later edits desynchronize attribute lookups and the
@@ -354,10 +421,125 @@ extension TextLabel {
             self.attributedString = snapshot
             typesetString = Self.typesettingString(for: snapshot)
             containerSize = .zero
-            attachmentMetrics = Self.syncAttachmentRunMetrics(in: snapshot)
+            let synced = Self.syncAttachmentRunMetrics(in: snapshot)
+            attachmentMetrics = synced.metrics
+            hasAttachmentAttribute = synced.hasAttachmentAttribute
             _highlightRegions = [:]
             generation = Self.makeGeneration()
             super.init()
+        }
+
+        /// Creates a layout from typesetting prepared ahead of time, on or off the main
+        /// thread.
+        ///
+        /// The new layout owns its own `containerSize`, `lineRenderer` and
+        /// `highlightRegions`, and adopts the prepared framesetter, measurement cache
+        /// and laid-out lines without re-running CoreText.
+        public convenience init(prepared: TextLabel.PreparedLayout) {
+            Self.preparedSource = prepared
+            defer { Self.preparedSource = nil }
+            self.init(attributedString: prepared.attributedString)
+        }
+
+        /// Adopts the immutable CoreText framesetter, laid-out lines and measurement
+        /// caches from `source` when both layouts represent equal text and unchanged
+        /// attachment metrics.
+        ///
+        /// The two layouts stay independent: changing `containerSize`, `lineRenderer`
+        /// or `highlightRegions` on either never affects the other. Call this before
+        /// measuring or laying out this layout.
+        public final func adoptTypesetting(from source: TextLabel.Layout) {
+            guard source !== self,
+                  source.attributedString === attributedString
+                  || source.attributedString.isEqual(to: attributedString)
+            else { return }
+            adoptImmutableTypesetting(from: source)
+        }
+
+        /// Adopts the immutable CoreText framesetter, laid-out lines and measurement
+        /// caches from `prepared` when it represents equal text and unchanged
+        /// attachment metrics.
+        public final func adoptPreparedLayout(_ prepared: TextLabel.PreparedLayout) {
+            guard prepared.attributedString === attributedString
+                || prepared.attributedString.isEqual(to: attributedString)
+            else { return }
+            adoptImmutableTypesetting(from: prepared)
+        }
+
+        private func adoptImmutableTypesetting(from source: TextLabel.Layout) {
+            _hasLineDrawingActions = source._hasLineDrawingActions
+            _hasHighlightAttributes = source._hasHighlightAttributes
+            _usesFrameDerivedMeasurement = source._usesFrameDerivedMeasurement
+            _runDelegateLocations = source._runDelegateLocations
+            hasAttachmentAttribute = source.hasAttachmentAttribute
+
+            if source.hasAttachmentAttribute {
+                let synced = Self.syncAttachmentRunMetrics(in: attributedString)
+                attachmentMetrics = synced.metrics
+                guard synced.metrics == source.attachmentMetrics else { return }
+            } else {
+                attachmentMetrics = []
+            }
+
+            if cachedFramesetter == nil {
+                cachedFramesetter = source.cachedFramesetter
+            }
+            if passFramesetters.isEmpty, !source.passFramesetters.isEmpty {
+                passFramesetters = source.passFramesetters
+            }
+            if measurementFill == nil {
+                measurementFill = source.measurementFill ?? source.adoptedFill
+            }
+            if suggestedSizeCache == nil {
+                suggestedSizeCache = source.suggestedSizeCache
+            }
+            if suggestedSizeHistory.isEmpty, !source.suggestedSizeHistory.isEmpty {
+                suggestedSizeHistory = source.suggestedSizeHistory
+            }
+            if naturalSizeCache == nil {
+                naturalSizeCache = source.naturalSizeCache
+                naturalUnbrokenWidth = source.naturalUnbrokenWidth
+            }
+        }
+
+        private func adoptImmutableTypesetting(from prepared: TextLabel.PreparedLayout) {
+            _hasLineDrawingActions = prepared.hasLineDrawingActions
+            _hasHighlightAttributes = prepared.hasHighlightAttributes
+            _usesFrameDerivedMeasurement = prepared.usesFrameDerivedMeasurement
+            _runDelegateLocations = prepared.runDelegateLocations
+            hasAttachmentAttribute = prepared.hasAttachmentAttribute
+
+            if prepared.hasAttachmentAttribute {
+                let synced = Self.syncAttachmentRunMetrics(in: attributedString)
+                attachmentMetrics = synced.metrics
+                guard synced.metrics == prepared.attachmentMetrics else { return }
+            } else {
+                attachmentMetrics = []
+            }
+
+            if cachedFramesetter == nil {
+                cachedFramesetter = prepared.framesetter
+            }
+            if passFramesetters.isEmpty, !prepared.passFramesetters.isEmpty {
+                passFramesetters = prepared.passFramesetters
+            }
+            if measurementFill == nil {
+                measurementFill = prepared.measurementFill ?? prepared.adoptedFill
+            }
+            if suggestedSizeCache == nil, let entry = prepared.suggestedSizeEntry {
+                suggestedSizeCache = entry
+                if suggestedSizeHistory.isEmpty {
+                    suggestedSizeHistory = [entry]
+                }
+            }
+            if naturalSizeCache == nil {
+                naturalSizeCache = prepared.naturalSizeCache
+                naturalUnbrokenWidth = prepared.naturalUnbrokenWidth
+            }
+        }
+
+        var hasReusableTypesetting: Bool {
+            cachedFramesetter != nil || !passFramesetters.isEmpty || measurementFill != nil || adoptedFill != nil
         }
 
         /// Regenerates CoreText lines for the current `containerSize`.
@@ -381,7 +563,9 @@ extension TextLabel {
             // Rebuilding lines from the existing one would pick up an attachment's new width
             // while keeping its old line height, so the framesetter is rebuilt too — this is
             // the only way a changed run delegate is observed.
-            attachmentMetrics = Self.syncAttachmentRunMetrics(in: attributedString)
+            let synced = Self.syncAttachmentRunMetrics(in: attributedString)
+            attachmentMetrics = synced.metrics
+            hasAttachmentAttribute = synced.hasAttachmentAttribute
             cachedFramesetter = nil
             passFramesetters.removeAll()
             generateLayout()
@@ -423,15 +607,21 @@ extension TextLabel {
 
         /// Pushes each attachment's current `size` into the metrics its run delegate
         /// reports, so a subclass that computes `size` is measured with today's value.
-        /// Returns the metrics, in text order.
-        private static func syncAttachmentRunMetrics(in string: NSAttributedString) -> [AttachmentMetrics] {
-            guard string.length > 0 else { return [] }
+        /// Returns the metrics in text order and whether any `.litextAttachment`
+        /// attribute appeared in `string`.
+        private static func syncAttachmentRunMetrics(
+            in string: NSAttributedString,
+        ) -> (metrics: [AttachmentMetrics], hasAttachmentAttribute: Bool) {
+            guard string.length > 0 else { return ([], false) }
             var metrics: [AttachmentMetrics] = []
+            var hasAttachmentAttribute = false
             string.enumerateAttribute(
                 .litextAttachment,
                 in: NSRange(location: 0, length: string.length),
                 options: [],
             ) { value, range, _ in
+                guard let value else { return }
+                hasAttachmentAttribute = true
                 guard let attachment = value as? TextLabel.Attachment else { return }
                 let synced = attachment.syncRunMetrics()
                 metrics.append(AttachmentMetrics(
@@ -440,7 +630,32 @@ extension TextLabel {
                     descent: synced.descent,
                 ))
             }
-            return metrics
+            return (metrics, hasAttachmentAttribute)
+        }
+
+        /// Reads each attachment's current run-delegate metrics box without hopping to
+        /// the main actor, for background preparation.
+        fileprivate nonisolated static func snapshotAttachmentRunMetrics(
+            in string: NSAttributedString,
+        ) -> (metrics: [AttachmentMetrics], hasAttachmentAttribute: Bool) {
+            guard string.length > 0 else { return ([], false) }
+            var metrics: [AttachmentMetrics] = []
+            var hasAttachmentAttribute = false
+            string.enumerateAttribute(
+                .litextAttachment,
+                in: NSRange(location: 0, length: string.length),
+                options: [],
+            ) { value, range, _ in
+                guard let value else { return }
+                hasAttachmentAttribute = true
+                guard let attachment = value as? TextLabel.Attachment else { return }
+                metrics.append(AttachmentMetrics(
+                    location: range.location,
+                    size: attachment.runMetrics.size,
+                    descent: attachment.runMetrics.descent,
+                ))
+            }
+            return (metrics, hasAttachmentAttribute)
         }
 
         /// The size the text needs within `size`. Zero or `.greatestFiniteMagnitude`
@@ -460,6 +675,19 @@ extension TextLabel {
             if let remembered = suggestedSizeHistory.first(where: { $0.input == size }) {
                 suggestedSizeCache = remembered
                 return remembered.output
+            }
+            // Proposals at the same width whose height is effectively unbounded
+            // (`.greatestFiniteMagnitude` vs `maxLayoutHeight`) yield identical sizes
+            // whenever the measured height fits comfortably below `maxLayoutDimension`.
+            if size.height >= Self.maxLayoutHeight,
+               let compatible = suggestedSizeHistory.first(where: {
+                   $0.input.width == size.width
+                       && $0.input.height >= Self.maxLayoutHeight
+                       && $0.output.height < Self.maxLayoutDimension
+               })
+            {
+                rememberSuggestedSize(input: size, output: compatible.output)
+                return compatible.output
             }
 
             // Fast path: once the unconstrained (natural) size is known, any constraint
@@ -501,6 +729,10 @@ extension TextLabel {
             if let measuredFill {
                 measurementFill = measuredFill
                 suggestedSize = measuredFill.measuredSize
+                if !measuredFill.hasSoftWrap, naturalSizeCache == nil {
+                    naturalSizeCache = measuredFill.measuredSize
+                    naturalUnbrokenWidth = measuredFill.unbrokenWidth
+                }
             } else {
                 suggestedSize = CTFramesetterSuggestFrameSizeWithConstraints(
                     framesetter,
@@ -611,14 +843,14 @@ extension TextLabel {
             var result = [TextLabel.LayoutRun]()
             enumerateRuns(
                 inLines: 0 ..< lines.count,
-                carrying: [key.rawValue as CFString],
+                carrying: key.rawValue as CFString,
             ) { lineIndex, _, lineOrigin, glyphRun in
                 let attributes = CTRunGetAttributes(glyphRun) as? [NSAttributedString.Key: Any] ?? [:]
                 result.append(TextLabel.LayoutRun(
                     lineIndex: lineIndex,
                     attributes: attributes,
                     stringRange: NSRange(CTRunGetStringRange(glyphRun)),
-                    rect: runBoundingRect(glyphRun, lineOrigin: lineOrigin),
+                    rect: Self.runBoundingRect(glyphRun, lineOrigin: lineOrigin),
                     lineRect: lineMetrics[lineIndex].clippedRect(
                         at: lineOrigin,
                         containerWidth: containerSize.width,
@@ -656,51 +888,51 @@ extension TextLabel {
         }
 
         private func processLineDrawingActions(in context: CGContext, lineIndices: Range<Int>) {
-            guard hasLineDrawingActions else { return }
+            guard hasLineDrawingActions, let lines, let lineOrigins else { return }
 
             // An action is line-scoped, but CoreText splits a line into several runs
             // wherever attributes or fonts change. Each action runs once per line.
-            var invokedLineIndex = -1
             var invokedActions: [ObjectIdentifier] = []
-            enumerateRuns(
-                inLines: lineIndices,
-                carrying: [Self.lineDrawingRunKey],
-            ) { lineIndex, line, lineOrigin, glyphRun in
-                guard let action = Self.runAttributeValue(glyphRun, Self.lineDrawingRunKey)
-                    as? TextLabel.LineDrawingAction
-                else { return }
-                if lineIndex != invokedLineIndex {
-                    invokedLineIndex = lineIndex
-                    invokedActions.removeAll(keepingCapacity: true)
-                }
-                let actionID = ObjectIdentifier(action)
-                guard !invokedActions.contains(actionID) else { return }
-                invokedActions.append(actionID)
+            for lineIndex in lineIndices {
+                let line = lines[lineIndex]
+                let glyphRuns = CTLineGetGlyphRuns(line)
+                let runCount = CFArrayGetCount(glyphRuns)
+                invokedActions.removeAll(keepingCapacity: true)
+                for runIndex in 0 ..< runCount {
+                    let glyphRun = unsafeBitCast(CFArrayGetValueAtIndex(glyphRuns, runIndex), to: CTRun.self)
+                    guard let action = Self.runAttributeValue(glyphRun, Self.lineDrawingRunKey)
+                        as? TextLabel.LineDrawingAction
+                    else { continue }
+                    let actionID = ObjectIdentifier(action)
+                    guard !invokedActions.contains(actionID) else { continue }
+                    invokedActions.append(actionID)
 
-                context.saveGState()
-                action.action(context, line, lineOrigin)
-                context.restoreGState()
+                    context.saveGState()
+                    action.action(context, line, lineOrigins[lineIndex])
+                    context.restoreGState()
+                }
             }
         }
 
-        /// Calls `body` for every glyph run in `lineIndices` that carries at least
-        /// one of `keys`, in line order and then in the line's run order.
+        /// Calls `body` for every glyph run in `lineIndices` that carries `key`,
+        /// in line order and then in the line's run order.
         ///
         /// Runs are pre-filtered through `runAttributeValue`, so attribute
         /// dictionaries are only bridged into Swift for runs the caller wants.
         private func enumerateRuns(
             inLines lineIndices: Range<Int>,
-            carrying keys: [CFString],
+            carrying key: CFString,
             _ body: (_ lineIndex: Int, _ line: CTLine, _ lineOrigin: CGPoint, _ run: CTRun) -> Void,
         ) {
             guard let lines, let lineOrigins else { return }
 
             for lineIndex in lineIndices {
                 let line = lines[lineIndex]
-                let glyphRuns = CTLineGetGlyphRuns(line) as NSArray
-                for runIndex in 0 ..< glyphRuns.count {
-                    let glyphRun = glyphRuns[runIndex] as! CTRun
-                    guard keys.contains(where: { Self.runAttributeValue(glyphRun, $0) != nil }) else { continue }
+                let glyphRuns = CTLineGetGlyphRuns(line)
+                let runCount = CFArrayGetCount(glyphRuns)
+                for runIndex in 0 ..< runCount {
+                    let glyphRun = unsafeBitCast(CFArrayGetValueAtIndex(glyphRuns, runIndex), to: CTRun.self)
+                    guard Self.runAttributeValue(glyphRun, key) != nil else { continue }
                     body(lineIndex, line, lineOrigins[lineIndex], glyphRun)
                 }
             }
@@ -717,12 +949,64 @@ extension TextLabel {
             // Extraction walks every glyph run of every line. Text carrying neither
             // links nor attachments can never produce a region, so the walk is skipped
             // rather than repeated on each layout pass.
-            guard hasHighlightAttributes else {
+            guard hasHighlightAttributes, let fill = adoptedFill else {
                 _highlightRegionsArray = []
                 return
             }
-            extractHighlightRegions()
-            _highlightRegionsArray = Array(_highlightRegions.values)
+            let containerWidth = containerSize.width
+            let templates: [HighlightRegionTemplate]
+            if let cached = fill.highlightCache.entry, cached.containerWidth == containerWidth {
+                templates = cached.templates
+            } else {
+                templates = Self.extractHighlightTemplates(
+                    from: fill,
+                    attributedString: attributedString,
+                    hasAttachmentAttribute: hasAttachmentAttribute,
+                    containerWidth: containerWidth,
+                )
+                fill.highlightCache.entry = CachedHighlightTemplates(
+                    containerWidth: containerWidth,
+                    templates: templates,
+                )
+            }
+            let offsetY = anchorHeight - fill.pathSize.height
+            materializeHighlightRegions(from: templates, offsetY: offsetY)
+        }
+
+        private func materializeHighlightRegions(
+            from templates: [HighlightRegionTemplate],
+            offsetY: CGFloat,
+        ) {
+            guard !templates.isEmpty else {
+                _highlightRegionsArray = []
+                return
+            }
+            var regions = [TextLabel.HighlightRegion]()
+            regions.reserveCapacity(templates.count)
+            for template in templates {
+                let region = TextLabel.HighlightRegion(
+                    kind: template.kind,
+                    attributes: template.attributes,
+                    stringRange: template.stringRange,
+                )
+                if offsetY == 0 {
+                    for rect in template.rects {
+                        region.addRect(rect)
+                    }
+                } else {
+                    for rect in template.rects {
+                        region.addRect(CGRect(
+                            x: rect.origin.x,
+                            y: rect.origin.y + offsetY,
+                            width: rect.size.width,
+                            height: rect.size.height,
+                        ))
+                    }
+                }
+                _highlightRegions[RegionKey(kind: template.kind, location: template.stringRange.location)] = region
+                regions.append(region)
+            }
+            _highlightRegionsArray = regions
         }
 
         /// The rects covering `range`, in CoreText layout space (lower-left origin).
@@ -789,7 +1073,7 @@ extension TextLabel {
         /// The index of the first line whose string range ends after `index`, or
         /// `lines.count` if none does. Frame lines hold consecutive, ascending string
         /// ranges, so the lines before it cannot contain `index` or anything later.
-        private static func firstLineIndex(endingAfter index: Int, in lines: [CTLine]) -> Int {
+        private nonisolated static func firstLineIndex(endingAfter index: Int, in lines: [CTLine]) -> Int {
             var low = 0
             var high = lines.count
             while low < high {
@@ -1029,9 +1313,10 @@ extension TextLabel {
                 return
             }
 
-            // A measurement pass over the same width already laid out every line;
-            // reuse it and translate the origins into the container's height.
-            if adoptMeasurementFillIfMatching() {
+            // A measurement or earlier layout pass over the same width (or an
+            // unwrapped fill that already fits) laid out every line; reuse it and
+            // translate the origins into the container's height.
+            if adoptExistingFillIfMatching() {
                 return
             }
 
@@ -1043,7 +1328,7 @@ extension TextLabel {
                 width: containerSize.width,
                 height: Self.maxLayoutHeight,
             )).height
-            if adoptMeasurementFillIfMatching() {
+            if adoptExistingFillIfMatching() {
                 return
             }
 
@@ -1087,14 +1372,29 @@ extension TextLabel {
             containerSize.width > 0 ? containerSize.width : Self.maxLayoutDimension
         }
 
-        private func adoptMeasurementFillIfMatching() -> Bool {
-            guard let fill = measurementFill,
-                  fill.isComplete,
-                  fill.pathSize.width == layoutPathWidth,
-                  anchorHeight <= Self.maxLayoutDimension
-            else { return false }
-            adopt(fill)
-            return true
+        private func adoptExistingFillIfMatching() -> Bool {
+            if let fill = adoptedFill, fillMatchesContainer(fill) {
+                adopt(fill)
+                return true
+            }
+            if let fill = measurementFill, fillMatchesContainer(fill) {
+                adopt(fill)
+                return true
+            }
+            return false
+        }
+
+        private func fillMatchesContainer(_ fill: FrameFill) -> Bool {
+            guard fill.isComplete, anchorHeight <= fill.pathSize.height else { return false }
+            if fill.pathSize.width == layoutPathWidth {
+                return true
+            }
+            // A fill that never soft-wrapped breaks no lines at any width that fits its
+            // widest line (including trailing whitespace), and left/natural LTR x-origins
+            // do not depend on the container width.
+            return !fill.hasSoftWrap
+                && usesFrameDerivedMeasurement
+                && fill.unbrokenWidth <= layoutPathWidth
         }
 
         /// Takes a fill's lines and moves its origins into the current container,
@@ -1117,24 +1417,7 @@ extension TextLabel {
                     CGPoint(x: $0.x, y: $0.y + offsetY)
                 }
             }
-            lineBoxesAreOrdered = computeLineBoxesAreOrdered()
-        }
-
-        /// One pass over the boxes per layout, so every lookup after it can
-        /// binary-search. A NaN in any box fails the comparisons and counts as
-        /// out of order.
-        private func computeLineBoxesAreOrdered() -> Bool {
-            guard let lineOrigins, let lineMetrics, lineMetrics.count > 1 else { return true }
-            var previous = lineMetrics[0].rect(at: lineOrigins[0])
-            for index in 1 ..< lineMetrics.count {
-                let box = lineMetrics[index].rect(at: lineOrigins[index])
-                guard box.minY <= previous.minY,
-                      box.midY <= previous.midY,
-                      box.maxY <= previous.maxY
-                else { return false }
-                previous = box
-            }
-            return true
+            lineBoxesAreOrdered = offsetY.isFinite && fill.lineBoxesAreOrdered
         }
 
         private func makeFrameFill(constraint: CGSize, clampsToMaxLayoutDimension: Bool) -> FrameFill {
@@ -1158,6 +1441,20 @@ extension TextLabel {
             if let fill = makeFillInPasses(pathSize: pathSize) {
                 return fill
             }
+            return Self.makeDirectFrameFill(
+                framesetter: framesetter,
+                attributedString: attributedString,
+                pathSize: pathSize,
+                usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+            )
+        }
+
+        private nonisolated static func makeDirectFrameFill(
+            framesetter: CTFramesetter,
+            attributedString: NSAttributedString,
+            pathSize: CGSize,
+            usesFrameDerivedMeasurement: Bool,
+        ) -> FrameFill {
             let containerPath = CGPath(
                 rect: CGRect(origin: .zero, size: pathSize),
                 transform: nil,
@@ -1177,23 +1474,40 @@ extension TextLabel {
             var metrics = [LineMetrics]()
             metrics.reserveCapacity(frameLines.count)
             for index in 0 ..< frameLines.count {
-                metrics.append(lineMetrics(of: frameLines[index], isLastLine: index == frameLines.count - 1))
+                metrics.append(lineMetrics(
+                    of: frameLines[index],
+                    isLastLine: index == frameLines.count - 1,
+                    usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                ))
             }
 
             let visibleRange = CTFrameGetVisibleStringRange(ctFrame)
-            let pass = Self.makeTypesettingPass()
+            let pass = makeTypesettingPass()
             return assembleFill(
                 lines: frameLines,
                 origins: origins,
                 metrics: metrics,
                 pathSize: pathSize,
                 isComplete: visibleRange.location + visibleRange.length >= attributedString.length,
+                text: attributedString.string as NSString,
                 linePasses: [Int](repeating: pass, count: frameLines.count),
                 passLengths: [pass: attributedString.length],
             )
         }
 
         private func lineMetrics(of line: CTLine, isLastLine: Bool) -> LineMetrics {
+            Self.lineMetrics(
+                of: line,
+                isLastLine: isLastLine,
+                usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+            )
+        }
+
+        private nonisolated static func lineMetrics(
+            of line: CTLine,
+            isLastLine: Bool,
+            usesFrameDerivedMeasurement: Bool,
+        ) -> LineMetrics {
             var ascent: CGFloat = 0
             var descent: CGFloat = 0
             var leading: CGFloat = 0
@@ -1224,14 +1538,60 @@ extension TextLabel {
             linePasses: [Int],
             passLengths: [Int: Int],
         ) -> FrameFill {
+            Self.assembleFill(
+                lines: lines,
+                origins: origins,
+                metrics: metrics,
+                pathSize: pathSize,
+                isComplete: isComplete,
+                text: attributedString.string as NSString,
+                linePasses: linePasses,
+                passLengths: passLengths,
+            )
+        }
+
+        private nonisolated static func assembleFill(
+            lines: [CTLine],
+            origins: [CGPoint],
+            metrics: [LineMetrics],
+            pathSize: CGSize,
+            isComplete: Bool,
+            text: NSString,
+            linePasses: [Int],
+            passLengths: [Int: Int],
+        ) -> FrameFill {
             var maxLineTrailingX: CGFloat = 0
             var maxLineEndX: CGFloat = 0
             var minLineY = pathSize.height
+            let textLength = text.length
+            var hasSoftWrap = !isComplete
+            var lineBoxesAreOrdered = true
+            var previousBox: CGRect?
+            let lastIndex = lines.count - 1
             for index in 0 ..< lines.count {
                 let metric = metrics[index]
-                maxLineTrailingX = max(maxLineTrailingX, origins[index].x + metric.width - metric.trailingWhitespaceWidth)
-                maxLineEndX = max(maxLineEndX, origins[index].x + metric.width)
-                minLineY = min(minLineY, origins[index].y - metric.descent)
+                let origin = origins[index]
+                maxLineTrailingX = max(maxLineTrailingX, origin.x + metric.width - metric.trailingWhitespaceWidth)
+                maxLineEndX = max(maxLineEndX, origin.x + metric.width)
+                minLineY = min(minLineY, origin.y - metric.descent)
+                if lineBoxesAreOrdered {
+                    let box = metric.rect(at: origin)
+                    if let previous = previousBox {
+                        if !(box.minY <= previous.minY && box.midY <= previous.midY && box.maxY <= previous.maxY) {
+                            lineBoxesAreOrdered = false
+                        }
+                    } else if box.minY.isNaN || box.midY.isNaN || box.maxY.isNaN {
+                        lineBoxesAreOrdered = false
+                    }
+                    previousBox = box
+                }
+                if !hasSoftWrap, index < lastIndex {
+                    let lineRange = CTLineGetStringRange(lines[index])
+                    let lineEnd = lineRange.location + lineRange.length
+                    if lineEnd <= 0 || lineEnd > textLength || !isHardLineBreak(text.character(at: lineEnd - 1)) {
+                        hasSoftWrap = true
+                    }
+                }
             }
 
             // CTFramesetterSuggestFrameSizeWithConstraints reports the exact used
@@ -1249,14 +1609,24 @@ extension TextLabel {
                 measuredSize: measuredSize,
                 unbrokenWidth: maxLineEndX,
                 isComplete: isComplete,
+                hasSoftWrap: hasSoftWrap,
+                lineBoxesAreOrdered: lineBoxesAreOrdered,
                 linePasses: linePasses,
                 passLengths: passLengths,
             )
         }
 
-        private static var lastTypesettingPass = 0
+        @inline(__always)
+        private nonisolated static func isHardLineBreak(_ codeUnit: unichar) -> Bool {
+            codeUnit == 0x0A || codeUnit == 0x0D || codeUnit == 0x85 || codeUnit == 0x2028 || codeUnit == 0x2029
+        }
 
-        private static func makeTypesettingPass() -> Int {
+        private nonisolated static let typesettingPassLock = NSLock()
+        private nonisolated(unsafe) static var lastTypesettingPass = 0
+
+        private nonisolated static func makeTypesettingPass() -> Int {
+            typesettingPassLock.lock()
+            defer { typesettingPassLock.unlock() }
             lastTypesettingPass += 1
             return lastTypesettingPass
         }
@@ -1330,9 +1700,7 @@ extension TextLabel {
                     passLengths[reusedPass] = previous.passLengths[reusedPass] ?? 0
                 }
             }
-            guard passLengths.values.reduce(0, +) <= retainedTextAllowance else { return nil }
-
-            guard let tail = typesetTail(
+            guard passLengths.values.reduce(0, +) <= retainedTextAllowance, let tail = typesetTail(
                 from: anchorStart,
                 to: length,
                 anchorLine: previousLines[reusedCount],
@@ -1373,9 +1741,41 @@ extension TextLabel {
             pathSize: CGSize,
             keepsFramesetter: Bool = false,
         ) -> TailPass? {
+            Self.typesetTail(
+                from: anchorStart,
+                to: end,
+                anchorLine: anchorLine,
+                anchorOrigin: anchorOrigin,
+                pathSize: pathSize,
+                attributedString: attributedString,
+                typesetString: typesetString,
+                usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                passFramesetters: &passFramesetters,
+                keepsFramesetter: keepsFramesetter,
+            )
+        }
+
+        private nonisolated static func typesetTail(
+            from anchorStart: Int,
+            to end: Int,
+            anchorLine: CTLine,
+            anchorOrigin: CGPoint,
+            pathSize: CGSize,
+            attributedString: NSAttributedString,
+            typesetString: NSAttributedString,
+            usesFrameDerivedMeasurement: Bool,
+            passFramesetters: inout [NSRange: CTFramesetter],
+            keepsFramesetter: Bool,
+        ) -> TailPass? {
             let tailRange = NSRange(location: anchorStart, length: end - anchorStart)
             let frame = CTFramesetterCreateFrame(
-                tailFramesetter(for: tailRange, keepsFramesetter: keepsFramesetter),
+                tailFramesetter(
+                    for: tailRange,
+                    attributedString: attributedString,
+                    typesetString: typesetString,
+                    passFramesetters: &passFramesetters,
+                    keepsFramesetter: keepsFramesetter,
+                ),
                 CFRange(location: tailRange.location, length: tailRange.length),
                 CGPath(rect: CGRect(origin: .zero, size: pathSize), transform: nil),
                 nil,
@@ -1385,10 +1785,10 @@ extension TextLabel {
             var tailOrigins = [CGPoint](repeating: .zero, count: tailLines.count)
             CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &tailOrigins)
             guard NSEqualRanges(
-                NSRange(CTLineGetStringRange(firstTailLine)),
-                NSRange(CTLineGetStringRange(anchorLine)),
-            ),
-                tailOrigins[0].x == anchorOrigin.x
+                      NSRange(CTLineGetStringRange(firstTailLine)),
+                      NSRange(CTLineGetStringRange(anchorLine)),
+                  ),
+                  tailOrigins[0].x == anchorOrigin.x
             else { return nil }
 
             var origins = [CGPoint]()
@@ -1397,7 +1797,11 @@ extension TextLabel {
             metrics.reserveCapacity(tailLines.count)
             let shift = anchorOrigin.y - tailOrigins[0].y
             for index in 0 ..< tailLines.count {
-                let metric = lineMetrics(of: tailLines[index], isLastLine: index == tailLines.count - 1)
+                let metric = lineMetrics(
+                    of: tailLines[index],
+                    isLastLine: index == tailLines.count - 1,
+                    usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                )
                 let origin = CGPoint(x: tailOrigins[index].x, y: tailOrigins[index].y + shift)
                 // The whole string's frame would have dropped this line off the end of the
                 // path; let typesetting it decide where the text stops.
@@ -1417,7 +1821,13 @@ extension TextLabel {
         /// The framesetter of the pass that lays out `tailRange`: one over a string
         /// whose text before the range is spaces. A pass of a whole typeset keeps its
         /// framesetter for the next width; a streamed edit's is used once.
-        private func tailFramesetter(for tailRange: NSRange, keepsFramesetter: Bool) -> CTFramesetter {
+        private nonisolated static func tailFramesetter(
+            for tailRange: NSRange,
+            attributedString: NSAttributedString,
+            typesetString: NSAttributedString,
+            passFramesetters: inout [NSRange: CTFramesetter],
+            keepsFramesetter: Bool,
+        ) -> CTFramesetter {
             if let kept = passFramesetters[tailRange] {
                 return kept
             }
@@ -1427,8 +1837,8 @@ extension TextLabel {
                 + text.substring(with: NSRange(location: tailRange.location - 1, length: 1))
             let tailString = NSMutableAttributedString(string: placeholder)
             tailString.append(typesetString.attributedSubstring(from: tailRange))
-            if text.length > Self.longStringLength {
-                Self.padToLongString(tailString)
+            if text.length > longStringLength {
+                padToLongString(tailString)
             }
             let framesetter = CTFramesetterCreateWithAttributedString(tailString)
             if keepsFramesetter {
@@ -1448,13 +1858,23 @@ extension TextLabel {
             Set(adoptedFill?.linePasses ?? []).count
         }
 
+        private var _runDelegateLocations: [Int]?
+
         /// Where the run delegates of `typesetString` start, in ascending order.
-        private lazy var runDelegateLocations: [Int] = {
+        private var runDelegateLocations: [Int] {
+            if let cached = _runDelegateLocations {
+                return cached
+            }
+            let locations = Self.computeRunDelegateLocations(in: typesetString)
+            _runDelegateLocations = locations
+            return locations
+        }
+
+        private nonisolated static func computeRunDelegateLocations(in string: NSAttributedString) -> [Int] {
             var locations = [Int]()
-            let string = typesetString
             guard string.length > 0 else { return locations }
             string.enumerateAttribute(
-                Self.runDelegateKey,
+                runDelegateKey,
                 in: NSRange(location: 0, length: string.length),
                 options: [.longestEffectiveRangeNotRequired],
             ) { value, range, _ in
@@ -1463,18 +1883,18 @@ extension TextLabel {
                 }
             }
             return locations
-        }()
+        }
 
-        private static let runDelegateKey = NSAttributedString.Key(kCTRunDelegateAttributeName as String)
+        private nonisolated static let runDelegateKey = NSAttributedString.Key(kCTRunDelegateAttributeName as String)
 
         /// Whether one typesetter over the whole string would spend well over a pass's
         /// worth of work on its run delegates. Only a string CoreText typesets as a long
         /// one is typeset in passes; see `longStringLength`.
         private var typesetsInPasses: Bool {
             let length = attributedString.length
+            guard length > Self.longStringLength else { return false }
             let delegates = runDelegateLocations.count
-            return length > Self.longStringLength
-                && delegates > 1
+            return delegates > 1
                 && delegates * length >= 2 * passPolicy.workPerPass
         }
 
@@ -1484,13 +1904,13 @@ extension TextLabel {
         /// the short one does: the same paragraph can take another line once its string
         /// grows past this length. A pass must break lines as one typesetter over the
         /// whole string would, so each pass typesets a string at least this long.
-        private static let longStringLength = 10240
+        private nonisolated static let longStringLength = 10240
 
         /// Appends a paragraph of spaces after `string` if CoreText would otherwise
         /// typeset it as a short string. The paragraph lies outside the range any pass
         /// lays out. Only for a pass over part of a long string: a short string's lines
         /// must stay the ones its own typesetter breaks.
-        private static func padToLongString(_ string: NSMutableAttributedString) {
+        private nonisolated static func padToLongString(_ string: NSMutableAttributedString) {
             // Well clear of the threshold, in case it is not the same everywhere.
             let padding = 2 * longStringLength - string.length
             guard padding > 0 else { return }
@@ -1500,11 +1920,22 @@ extension TextLabel {
         /// The work a pass over this string takes on: the policy's, or more once the
         /// string would otherwise need more passes than the policy allows.
         private var workPerPass: Int {
-            let policy = passPolicy
+            Self.workPerPass(
+                length: attributedString.length,
+                delegateCount: runDelegateLocations.count,
+                policy: passPolicy,
+            )
+        }
+
+        private nonisolated static func workPerPass(
+            length: Int,
+            delegateCount: Int,
+            policy: PassPolicy,
+        ) -> Int {
             let passes = max(1, policy.maximumPasses)
             // Equal passes each hold the delegates and the length of the whole over
             // their number, so their work is the whole's over its square.
-            let whole = Double(runDelegateLocations.count) * Double(attributedString.length)
+            let whole = Double(delegateCount) * Double(length)
             return max(policy.workPerPass, Int((whole / Double(passes * passes)).rounded(.up)))
         }
 
@@ -1524,11 +1955,15 @@ extension TextLabel {
 
         /// Where the pass that starts at `start`, a paragraph start, ends: the paragraph
         /// break after the run delegate that fills its work, or the end of the string.
-        private func passEnd(from start: Int, in text: NSString) -> Int {
+        private nonisolated static func passEnd(
+            from start: Int,
+            in text: NSString,
+            locations: [Int],
+            work: Int,
+            minimumPassLength: Int,
+        ) -> Int {
             let length = text.length
-            let work = workPerPass
-            let locations = runDelegateLocations
-            var index = Self.partitionPoint(locations.count) { locations[$0] >= start }
+            var index = partitionPoint(locations.count) { locations[$0] >= start }
             var count = 0
             var target = length
             while index < locations.count {
@@ -1540,8 +1975,8 @@ extension TextLabel {
                 index += 1
             }
             guard target < length else { return length }
-            let end = Self.paragraphEnd(in: text, after: target)
-            return length - end < passPolicy.minimumPassLength ? length : end
+            let end = paragraphEnd(in: text, after: target)
+            return length - end < minimumPassLength ? length : end
         }
 
         /// Typesets the whole string in passes; see `PassPolicy`. `nil` for text one pass
@@ -1559,12 +1994,43 @@ extension TextLabel {
         ///   spaces as long as the text before it.
         private func makeFillInPasses(pathSize: CGSize) -> FrameFill? {
             guard typesetsInPasses else { return nil }
+            return Self.makeFillInPasses(
+                pathSize: pathSize,
+                attributedString: attributedString,
+                typesetString: typesetString,
+                runDelegateLocations: runDelegateLocations,
+                passPolicy: passPolicy,
+                usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                passFramesetters: &passFramesetters,
+            )
+        }
+
+        private nonisolated static func makeFillInPasses(
+            pathSize: CGSize,
+            attributedString: NSAttributedString,
+            typesetString: NSAttributedString,
+            runDelegateLocations: [Int],
+            passPolicy: PassPolicy,
+            usesFrameDerivedMeasurement: Bool,
+            passFramesetters: inout [NSRange: CTFramesetter],
+        ) -> FrameFill? {
             let text = attributedString.string as NSString
             let length = text.length
-            var end = passEnd(from: 0, in: text)
+            let work = workPerPass(
+                length: length,
+                delegateCount: runDelegateLocations.count,
+                policy: passPolicy,
+            )
+            var end = passEnd(
+                from: 0,
+                in: text,
+                locations: runDelegateLocations,
+                work: work,
+                minimumPassLength: passPolicy.minimumPassLength,
+            )
             // The first pass needs a paragraph before its last one for the next to anchor on.
-            if end < length, Self.paragraphStart(in: text, endingAt: end) == 0 {
-                end = Self.paragraphEnd(in: text, after: end)
+            if end < length, paragraphStart(in: text, endingAt: end) == 0 {
+                end = paragraphEnd(in: text, after: end)
             }
             guard end < length else { return nil }
 
@@ -1574,7 +2040,7 @@ extension TextLabel {
                 headFramesetter = kept
             } else {
                 let head = NSMutableAttributedString(attributedString: typesetString.attributedSubstring(from: headRange))
-                Self.padToLongString(head)
+                padToLongString(head)
                 headFramesetter = CTFramesetterCreateWithAttributedString(head)
                 passFramesetters[headRange] = headFramesetter
             }
@@ -1592,33 +2058,47 @@ extension TextLabel {
             var metrics = [LineMetrics]()
             metrics.reserveCapacity(lines.count)
             for index in 0 ..< lines.count {
-                metrics.append(lineMetrics(of: lines[index], isLastLine: index == lines.count - 1))
+                metrics.append(lineMetrics(
+                    of: lines[index],
+                    isLastLine: index == lines.count - 1,
+                    usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                ))
             }
-            var pass = Self.makeTypesettingPass()
+            var pass = makeTypesettingPass()
             var linePasses = [Int](repeating: pass, count: lines.count)
             var passLengths = [pass: end]
             var isComplete = true
 
             while end < length {
-                let anchorStart = Self.paragraphStart(in: text, endingAt: end)
+                let anchorStart = paragraphStart(in: text, endingAt: end)
                 guard anchorStart > 0 else { return nil }
-                let kept = Self.firstLineIndex(endingAfter: anchorStart, in: lines)
+                let kept = firstLineIndex(endingAfter: anchorStart, in: lines)
                 guard kept > 0,
                       kept < lines.count,
                       CTLineGetStringRange(lines[kept]).location == anchorStart
                 else { return nil }
-                let nextEnd = passEnd(from: end, in: text)
+                let nextEnd = passEnd(
+                    from: end,
+                    in: text,
+                    locations: runDelegateLocations,
+                    work: work,
+                    minimumPassLength: passPolicy.minimumPassLength,
+                )
                 guard let tail = typesetTail(
-                    from: anchorStart,
-                    to: nextEnd,
-                    anchorLine: lines[kept],
-                    anchorOrigin: origins[kept],
-                    pathSize: pathSize,
-                    keepsFramesetter: true,
-                ),
-                    tail.isComplete || nextEnd == length
+                          from: anchorStart,
+                          to: nextEnd,
+                          anchorLine: lines[kept],
+                          anchorOrigin: origins[kept],
+                          pathSize: pathSize,
+                          attributedString: attributedString,
+                          typesetString: typesetString,
+                          usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                          passFramesetters: &passFramesetters,
+                          keepsFramesetter: true,
+                      ),
+                      tail.isComplete || nextEnd == length
                 else { return nil }
-                pass = Self.makeTypesettingPass()
+                pass = makeTypesettingPass()
                 lines.replaceSubrange(kept..., with: tail.lines)
                 origins.replaceSubrange(kept..., with: tail.origins)
                 metrics.replaceSubrange(kept..., with: tail.metrics)
@@ -1633,6 +2113,7 @@ extension TextLabel {
                 metrics: metrics,
                 pathSize: pathSize,
                 isComplete: isComplete,
+                text: text,
                 linePasses: linePasses,
                 passLengths: passLengths,
             )
@@ -1692,7 +2173,7 @@ extension TextLabel {
 
         /// The start of the paragraph that ends at `end`, the offset after a paragraph
         /// separator.
-        private static func paragraphStart(in text: NSString, endingAt end: Int) -> Int {
+        private nonisolated static func paragraphStart(in text: NSString, endingAt end: Int) -> Int {
             // The separator may be a carriage return and a line feed together.
             var separator = end - 1
             if end >= 2, text.character(at: end - 1) == 0x0A, text.character(at: end - 2) == 0x0D {
@@ -1704,7 +2185,7 @@ extension TextLabel {
 
         /// The end of the paragraph that holds the character at `offset`: the offset
         /// after its separator, or the length of the text.
-        private static func paragraphEnd(in text: NSString, after offset: Int) -> Int {
+        private nonisolated static func paragraphEnd(in text: NSString, after offset: Int) -> Int {
             let length = text.length
             var index = max(0, offset)
             while index < length {
@@ -1726,7 +2207,7 @@ extension TextLabel {
         /// The start of the paragraph that holds the character at `offset`, or of the
         /// paragraph `offset` ends. `nil` when `offset` falls between a carriage return
         /// and the line feed after it, which together end one paragraph.
-        private static func paragraphStart(in text: NSString, containing offset: Int) -> Int? {
+        private nonisolated static func paragraphStart(in text: NSString, containing offset: Int) -> Int? {
             let length = text.length
             if offset > 0, offset < length, text.character(at: offset - 1) == 0x0D, text.character(at: offset) == 0x0A {
                 return nil
@@ -1800,24 +2281,30 @@ extension TextLabel {
                 return index
             }
             let chunkLength = 512
-            var left = [unichar](repeating: 0, count: chunkLength)
-            var right = [unichar](repeating: 0, count: chunkLength)
-            var start = 0
-            while start < limit {
-                let count = min(chunkLength, limit - start)
-                let range = NSRange(location: start, length: count)
-                lhs.getCharacters(&left, range: range)
-                rhs.getCharacters(&right, range: range)
-                for offset in 0 ..< count where left[offset] != right[offset] {
-                    return start + offset
+            return withUnsafeTemporaryAllocation(of: unichar.self, capacity: chunkLength) { left in
+                withUnsafeTemporaryAllocation(of: unichar.self, capacity: chunkLength) { right in
+                    var start = 0
+                    while start < limit {
+                        let count = min(chunkLength, limit - start)
+                        let range = NSRange(location: start, length: count)
+                        lhs.getCharacters(left.baseAddress!, range: range)
+                        rhs.getCharacters(right.baseAddress!, range: range)
+                        if memcmp(left.baseAddress!, right.baseAddress!, count * MemoryLayout<unichar>.stride) != 0 {
+                            var offset = 0
+                            while left[offset] == right[offset] {
+                                offset += 1
+                            }
+                            return start + offset
+                        }
+                        start += count
+                    }
+                    return limit
                 }
-                start += count
             }
-            return limit
         }
 
-        private func frameDerivedMeasurementIsSafe() -> Bool {
-            guard attributedString.length > 0 else { return true }
+        nonisolated static func frameDerivedMeasurementIsSafe(in string: NSAttributedString) -> Bool {
+            guard string.length > 0 else { return true }
 
             // Frame-derived measurement reads the used width from line origins,
             // which only matches the framesetter's suggestion when x-origins do
@@ -1826,7 +2313,7 @@ extension TextLabel {
             // negative tail indent narrows every line without showing up in its
             // origin or width, so the frame would under-report the width the text
             // needs to stay on one line.
-            let hasUnsafeParagraphStyle = containsAttribute(.paragraphStyle) { value in
+            let hasUnsafeParagraphStyle = containsAttribute(.paragraphStyle, in: string) { value in
                 guard let style = value as? NSParagraphStyle else { return false }
                 let alignmentIsSafe = style.alignment == .left || style.alignment == .natural
                 return !alignmentIsSafe
@@ -1835,21 +2322,80 @@ extension TextLabel {
             }
             guard !hasUnsafeParagraphStyle else { return false }
 
-            return !containsRightToLeftContent()
+            return !containsRightToLeftContent(in: string)
         }
 
-        private func containsRightToLeftContent() -> Bool {
-            for scalar in attributedString.string.unicodeScalars {
-                switch scalar.value {
-                case 0x0590 ... 0x08FF, // Hebrew, Arabic, Syriac, and neighbours
-                     0xFB1D ... 0xFDFF, // Hebrew and Arabic presentation forms
-                     0xFE70 ... 0xFEFF, // Arabic presentation forms B
-                     0x10800 ... 0x10FFF, // ancient right-to-left scripts
-                     0x1E800 ... 0x1EFFF, // Adlam and other modern RTL additions
-                     0x200F, 0x202B, 0x202E, 0x2067: // directional formatting marks
-                    return true
-                default:
+        private nonisolated static func containsRightToLeftContent(in string: NSAttributedString) -> Bool {
+            let nsString = string.string as NSString
+            let length = nsString.length
+            guard length > 0 else { return false }
+            let cfString = nsString as CFString
+            // Pure ASCII text can never contain scalars at or above U+0590.
+            if CFStringGetCStringPtr(cfString, CFStringBuiltInEncodings.ASCII.rawValue) != nil {
+                return false
+            }
+            if let characters = CFStringGetCharactersPtr(cfString) {
+                return bufferContainsRightToLeft(characters, count: length)
+            }
+            let chunkLength = 512
+            return withUnsafeTemporaryAllocation(of: unichar.self, capacity: chunkLength) { buffer in
+                var start = 0
+                while start < length {
+                    // Overlap by 1 when a chunk ends on a high surrogate so surrogate pairs
+                    // straddling a chunk boundary are still inspected intact.
+                    let count = min(chunkLength, length - start)
+                    nsString.getCharacters(buffer.baseAddress!, range: NSRange(location: start, length: count))
+                    if bufferContainsRightToLeft(buffer.baseAddress!, count: count) {
+                        return true
+                    }
+                    if start + count < length, isRTLHighSurrogate(buffer[count - 1]) {
+                        start += count - 1
+                    } else {
+                        start += count
+                    }
+                }
+                return false
+            }
+        }
+
+        @inline(__always)
+        private nonisolated static func isRTLHighSurrogate(_ unit: unichar) -> Bool {
+            // High surrogates for U+10800...U+10FFF (0xD802, 0xD803) and
+            // U+1E800...U+1EFFF (0xD83A, 0xD83B).
+            unit == 0xD802 || unit == 0xD803 || unit == 0xD83A || unit == 0xD83B
+        }
+
+        private nonisolated static func bufferContainsRightToLeft(
+            _ buffer: UnsafePointer<unichar>,
+            count: Int,
+        ) -> Bool {
+            for index in 0 ..< count {
+                let unit = buffer[index]
+                if unit < 0x0590 {
                     continue
+                }
+                if unit <= 0x08FF {
+                    // Hebrew, Arabic, Syriac, and neighbours
+                    return true
+                }
+                if unit >= 0x200F, unit <= 0x2067 {
+                    if unit == 0x200F || unit == 0x202B || unit == 0x202E || unit == 0x2067 {
+                        return true
+                    }
+                    continue
+                }
+                if unit < 0xD800 {
+                    // Common CJK, Hangul, Latin extended, symbols — fast exit
+                    continue
+                }
+                if isRTLHighSurrogate(unit),
+                   index + 1 < count,
+                   (buffer[index + 1] & 0xFC00) == 0xDC00
+                {
+                    return true
+                }
+                if (unit >= 0xFB1D && unit <= 0xFDFF) || (unit >= 0xFE70 && unit <= 0xFEFF) {
+                    return true
                 }
             }
             return false
@@ -1914,7 +2460,7 @@ extension TextLabel {
 
         /// The first index in `0 ..< count` where `predicate` holds, or `count`.
         /// `predicate` must hold for every index after one where it holds.
-        private static func partitionPoint(_ count: Int, where predicate: (Int) -> Bool) -> Int {
+        private nonisolated static func partitionPoint(_ count: Int, where predicate: (Int) -> Bool) -> Int {
             var low = 0
             var high = count
             while low < high {
@@ -1928,32 +2474,145 @@ extension TextLabel {
             return low
         }
 
-        private func extractHighlightRegions() {
-            guard let lines, let lineMetrics else { return }
-            // The effective range last found for each highlight attribute. A link
-            // styled character by character splits into one run per character, and
-            // looking up the longest effective range again for each of them walks
-            // the whole link every time, which is quadratic in its length.
-            var effectiveRanges: [NSAttributedString.Key: NSRange] = [:]
-            enumerateRuns(
-                inLines: 0 ..< lines.count,
-                carrying: Self.highlightRunKeys,
-            ) { lineIndex, _, lineOrigin, glyphRun in
-                // Bridging the attribute dictionary into Swift is expensive, so
-                // it is reserved for the few runs carrying highlight attributes.
-                let attributes = CTRunGetAttributes(glyphRun) as? [NSAttributedString.Key: Any] ?? [:]
-                processHighlightRegionForRun(
-                    glyphRun,
-                    attributes: attributes,
-                    lineOrigin: lineOrigin,
-                    lineBox: lineMetrics[lineIndex].clippedRect(at: lineOrigin, containerWidth: containerSize.width),
-                    effectiveRanges: &effectiveRanges,
-                )
+        private nonisolated static func extractHighlightTemplates(
+            from fill: FrameFill,
+            attributedString: NSAttributedString,
+            hasAttachmentAttribute: Bool,
+            containerWidth: CGFloat,
+        ) -> [HighlightRegionTemplate] {
+            let lines = fill.lines
+            let lineOrigins = fill.lineOrigins
+            let lineMetrics = fill.lineMetrics
+            guard !lines.isEmpty else { return [] }
+
+            var lastLinkRange = NSRange(location: NSNotFound, length: 0)
+            var lastAttachmentRange = NSRange(location: NSNotFound, length: 0)
+            let rangeOfAllText = NSRange(location: 0, length: attributedString.length)
+
+            var indexByKey: [RegionKey: Int] = [:]
+            var kinds: [TextLabel.HighlightRegion.Kind] = []
+            var attrsList: [[NSAttributedString.Key: Any]] = []
+            var ranges: [NSRange] = []
+            var rectLists: [[CGRect]] = []
+
+            func appendRegion(
+                kind: TextLabel.HighlightRegion.Kind,
+                glyphRun: CTRun,
+                bridgedAttributes: inout [NSAttributedString.Key: Any]?,
+                stringRange: NSRange,
+                rect: CGRect,
+            ) {
+                let key = RegionKey(kind: kind, location: stringRange.location)
+                if let existingIndex = indexByKey[key] {
+                    rectLists[existingIndex].append(rect)
+                } else {
+                    let attributes = bridgedAttributes ?? {
+                        let bridged = CTRunGetAttributes(glyphRun) as? [NSAttributedString.Key: Any] ?? [:]
+                        bridgedAttributes = bridged
+                        return bridged
+                    }()
+                    indexByKey[key] = kinds.count
+                    kinds.append(kind)
+                    attrsList.append(attributes)
+                    ranges.append(stringRange)
+                    rectLists.append([rect])
+                }
             }
+
+            for lineIndex in 0 ..< lines.count {
+                let line = lines[lineIndex]
+                let glyphRuns = CTLineGetGlyphRuns(line)
+                let runCount = CFArrayGetCount(glyphRuns)
+                var cachedLineBox: CGRect?
+                let lineOrigin = lineOrigins[lineIndex]
+
+                for runIndex in 0 ..< runCount {
+                    let glyphRun = unsafeBitCast(CFArrayGetValueAtIndex(glyphRuns, runIndex), to: CTRun.self)
+                    let hasLink = runAttributeValue(glyphRun, linkRunKey) != nil
+                    let hasAttachment = hasAttachmentAttribute
+                        && runAttributeValue(glyphRun, attachmentRunKey) != nil
+                    guard hasLink || hasAttachment else { continue }
+
+                    let lineBox = cachedLineBox ?? {
+                        let box = lineMetrics[lineIndex].clippedRect(at: lineOrigin, containerWidth: containerWidth)
+                        cachedLineBox = box
+                        return box
+                    }()
+                    let stringRange = NSRange(CTRunGetStringRange(glyphRun))
+                    let runBounds = runBoundingRect(glyphRun, lineOrigin: lineOrigin).clippedHorizontally(to: lineBox)
+                    var bridgedAttributes: [NSAttributedString.Key: Any]?
+
+                    if hasLink {
+                        let effectiveRange = resolvedEffectiveRange(
+                            for: .link,
+                            in: attributedString,
+                            at: stringRange.location,
+                            fullRange: rangeOfAllText,
+                            cached: &lastLinkRange,
+                        )
+                        appendRegion(
+                            kind: .link,
+                            glyphRun: glyphRun,
+                            bridgedAttributes: &bridgedAttributes,
+                            stringRange: effectiveRange,
+                            rect: runBounds,
+                        )
+                    }
+                    if hasAttachment {
+                        let effectiveRange = resolvedEffectiveRange(
+                            for: .litextAttachment,
+                            in: attributedString,
+                            at: stringRange.location,
+                            fullRange: rangeOfAllText,
+                            cached: &lastAttachmentRange,
+                        )
+                        appendRegion(
+                            kind: .attachment,
+                            glyphRun: glyphRun,
+                            bridgedAttributes: &bridgedAttributes,
+                            stringRange: effectiveRange,
+                            rect: runBounds,
+                        )
+                    }
+                }
+            }
+
+            var result = [HighlightRegionTemplate]()
+            result.reserveCapacity(kinds.count)
+            for idx in 0 ..< kinds.count {
+                result.append(HighlightRegionTemplate(
+                    kind: kinds[idx],
+                    attributes: attrsList[idx],
+                    stringRange: ranges[idx],
+                    rects: rectLists[idx],
+                ))
+            }
+            return result
+        }
+
+        private nonisolated static func resolvedEffectiveRange(
+            for key: NSAttributedString.Key,
+            in attributedString: NSAttributedString,
+            at location: Int,
+            fullRange: NSRange,
+            cached: inout NSRange,
+        ) -> NSRange {
+            if cached.location != NSNotFound, cached.contains(location) {
+                return cached
+            }
+            var effectiveRange = NSRange()
+            _ = attributedString.attribute(
+                key,
+                at: location,
+                longestEffectiveRange: &effectiveRange,
+                in: fullRange,
+            )
+            cached = effectiveRange
+            return effectiveRange
         }
 
         @inline(__always)
-        private static func runAttributeValue(_ run: CTRun, _ key: CFString) -> AnyObject? {
+        private nonisolated static func runAttributeValue(_ run: CTRun, _ key: CFString) -> AnyObject? {
             let attributes = CTRunGetAttributes(run)
             guard let value = CFDictionaryGetValue(
                 attributes,
@@ -1966,18 +2625,23 @@ extension TextLabel {
             NSRange(location: 0, length: attributedString.length)
         }
 
-        /// Whether any value of `key` in the string satisfies `predicate`.
+        /// Whether any value of `key` in `string` satisfies `predicate`.
         ///
         /// Enumerating one key at a time keeps CoreText's attribute dictionaries out
         /// of Swift; `enumerateAttributes` would bridge every run's full dictionary.
-        private func containsAttribute(
+        fileprivate nonisolated static func containsAttribute(
             _ key: NSAttributedString.Key,
+            in string: NSAttributedString,
             where predicate: (Any) -> Bool,
         ) -> Bool {
-            guard attributedString.length > 0 else { return false }
+            guard string.length > 0 else { return false }
 
             var found = false
-            attributedString.enumerateAttribute(key, in: fullRange, options: []) { value, _, stop in
+            string.enumerateAttribute(
+                key,
+                in: NSRange(location: 0, length: string.length),
+                options: [],
+            ) { value, _, stop in
                 if let value, predicate(value) {
                     found = true
                     stop.pointee = true
@@ -1986,79 +2650,15 @@ extension TextLabel {
             return found
         }
 
-        private func attributedStringHasHighlightAttributes() -> Bool {
-            Self.highlightAttributes.contains { attribute in
-                containsAttribute(attribute.key) { _ in true }
-            }
-        }
-
-        private func attributedStringHasLineDrawingActions() -> Bool {
-            containsAttribute(.litextLineDrawingAction) { $0 is TextLabel.LineDrawingAction }
-        }
-
-        private func processHighlightRegionForRun(
-            _ glyphRun: CTRun,
-            attributes: [NSAttributedString.Key: Any],
-            lineOrigin: CGPoint,
-            lineBox: CGRect,
-            effectiveRanges: inout [NSAttributedString.Key: NSRange],
-        ) {
-            let stringRange = NSRange(CTRunGetStringRange(glyphRun))
-            // A link ending a wrapped line includes the whitespace hanging past the
-            // container; the region stops at the line box like a selection does.
-            let runBounds = runBoundingRect(glyphRun, lineOrigin: lineOrigin).clippedHorizontally(to: lineBox)
-
-            for attribute in Self.highlightAttributes where attributes[attribute.key] != nil {
-                // A longest effective range is maximal, so every location inside it
-                // has that same range; only a run outside it needs a new lookup.
-                var effectiveRange = NSRange()
-                if let cached = effectiveRanges[attribute.key], cached.contains(stringRange.location) {
-                    effectiveRange = cached
-                } else {
-                    _ = attributedString.attribute(
-                        attribute.key,
-                        at: stringRange.location,
-                        longestEffectiveRange: &effectiveRange,
-                        in: fullRange,
-                    )
-                    effectiveRanges[attribute.key] = effectiveRange
-                }
-                addHighlightRegion(
-                    kind: attribute.kind,
-                    attributes: attributes,
-                    stringRange: effectiveRange,
-                    rect: runBounds,
-                )
-            }
-        }
-
-        private func addHighlightRegion(
-            kind: TextLabel.HighlightRegion.Kind,
-            attributes: [NSAttributedString.Key: Any],
-            stringRange: NSRange,
-            rect: CGRect,
-        ) {
-            let key = RegionKey(kind: kind, location: stringRange.location)
-            let highlightRegion: TextLabel.HighlightRegion
-            if let existingRegion = _highlightRegions[key] {
-                highlightRegion = existingRegion
-            } else {
-                highlightRegion = TextLabel.HighlightRegion(
-                    kind: kind,
-                    attributes: attributes,
-                    stringRange: stringRange,
-                )
-                _highlightRegions[key] = highlightRegion
-            }
-
-            highlightRegion.addRect(rect)
+        fileprivate nonisolated static func attributedStringHasLineDrawingActions(_ string: NSAttributedString) -> Bool {
+            containsAttribute(.litextLineDrawingAction, in: string) { $0 is TextLabel.LineDrawingAction }
         }
 
         /// The run's typographic box in layout space: its advance width by its
         /// ascent and descent. Ink bounds would skip spaces, trim side bearings and
         /// vary in height from word to word; typographic bounds keep link regions
         /// uniform and give attachments exactly their run delegate's metrics.
-        private func runBoundingRect(_ glyphRun: CTRun, lineOrigin: CGPoint) -> CGRect {
+        private nonisolated static func runBoundingRect(_ glyphRun: CTRun, lineOrigin: CGPoint) -> CGRect {
             var ascent: CGFloat = 0
             var descent: CGFloat = 0
             let allGlyphs = CFRange(location: 0, length: 0)
@@ -2069,9 +2669,22 @@ extension TextLabel {
             let glyphCount = CTRunGetGlyphCount(glyphRun)
             var minX: CGFloat = 0
             if glyphCount > 0 {
-                var positions = [CGPoint](repeating: .zero, count: glyphCount)
-                CTRunGetPositions(glyphRun, allGlyphs, &positions)
-                minX = positions.lazy.map(\.x).min() ?? 0
+                if let positions = CTRunGetPositionsPtr(glyphRun) {
+                    var minimum = positions[0].x
+                    for index in 1 ..< glyphCount where positions[index].x < minimum {
+                        minimum = positions[index].x
+                    }
+                    minX = minimum
+                } else {
+                    minX = withUnsafeTemporaryAllocation(of: CGPoint.self, capacity: glyphCount) { buffer in
+                        CTRunGetPositions(glyphRun, allGlyphs, buffer.baseAddress!)
+                        var minimum = buffer[0].x
+                        for index in 1 ..< glyphCount where buffer[index].x < minimum {
+                            minimum = buffer[index].x
+                        }
+                        return minimum
+                    }
+                }
             }
 
             return CGRect(
@@ -2143,9 +2756,7 @@ extension TextLabel {
                 return caretIndex(at: point, in: hit)
             }
 
-            guard !lines.isEmpty else { return nil }
-
-            guard point.y < lineOrigins[lines.count - 1].y else { return nil }
+            guard !lines.isEmpty, point.y < lineOrigins[lines.count - 1].y else { return nil }
             let range = CTLineGetStringRange(lines[lines.count - 1])
             return range.location + range.length
         }
@@ -2403,7 +3014,7 @@ extension TextLabel.Layout {
     /// string ends soon after the line pays little, so such text is typeset a stretch
     /// of paragraphs at a time, each by a typesetter of its own, chained the way a
     /// streamed edit is (`typesetTail`). The result is the same lines.
-    struct PassPolicy {
+    struct PassPolicy: Sendable {
         /// The work one pass may take on before it ends at the next paragraph break:
         /// its run delegates times its length in UTF-16 units. Each delegate's line
         /// costs about 10 ns for every unit after it in the pass, so this keeps a
@@ -2419,5 +3030,271 @@ extension TextLabel.Layout {
         /// 180,000 units in a tenth of the time. Past this, passes take on more
         /// work instead.
         var maximumPasses = 12
+    }
+
+    fileprivate nonisolated static func prepareArtifacts(
+        for attributedString: NSAttributedString,
+        fittingWidth width: CGFloat?,
+    ) -> TextLabel.PreparedLayout {
+        let snapshot = attributedString.copy() as! NSAttributedString
+        let typesetString = typesettingString(for: snapshot)
+        let attachmentSnapshot = snapshotAttachmentRunMetrics(in: snapshot)
+        let usesFrameDerivedMeasurement = frameDerivedMeasurementIsSafe(in: snapshot)
+        let hasHighlightAttributes = attachmentSnapshot.hasAttachmentAttribute
+            || containsAttribute(.link, in: snapshot) { _ in true }
+        let hasLineDrawingActions = attributedStringHasLineDrawingActions(snapshot)
+
+        let policy = PassPolicy()
+        var runDelegateLocations: [Int]?
+        let typesetsInPasses: Bool
+        if snapshot.length > longStringLength {
+            let locations = computeRunDelegateLocations(in: typesetString)
+            runDelegateLocations = locations
+            typesetsInPasses = locations.count > 1
+                && locations.count * snapshot.length >= 2 * policy.workPerPass
+        } else {
+            typesetsInPasses = false
+        }
+
+        var framesetter: CTFramesetter?
+        func resolveFramesetter() -> CTFramesetter {
+            if let existing = framesetter {
+                return existing
+            }
+            let created = CTFramesetterCreateWithAttributedString(typesetString)
+            framesetter = created
+            return created
+        }
+
+        var passFramesetters: [NSRange: CTFramesetter] = [:]
+        var measurementFill: FrameFill?
+        var adoptedFill: FrameFill?
+        var suggestedSizeEntry: (input: CGSize, output: CGSize)?
+        var naturalSizeCache: CGSize?
+        var naturalUnbrokenWidth: CGFloat?
+        var measuredWidth: CGFloat?
+        var measuredSize: CGSize?
+
+        func makeFill(pathSize: CGSize) -> FrameFill {
+            if typesetsInPasses,
+               let locations = runDelegateLocations,
+               let passFill = makeFillInPasses(
+                   pathSize: pathSize,
+                   attributedString: snapshot,
+                   typesetString: typesetString,
+                   runDelegateLocations: locations,
+                   passPolicy: policy,
+                   usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+                   passFramesetters: &passFramesetters,
+               )
+            {
+                return passFill
+            }
+            return makeDirectFrameFill(
+                framesetter: resolveFramesetter(),
+                attributedString: snapshot,
+                pathSize: pathSize,
+                usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+            )
+        }
+
+        if let width, width.isValidLayoutDimension {
+            measuredWidth = width
+            let querySize = CGSize(width: width, height: .greatestFiniteMagnitude)
+            let pathWidth = width > 0 ? width : maxLayoutDimension
+
+            if usesFrameDerivedMeasurement {
+                let clampedPathSize = CGSize(
+                    width: min(pathWidth, maxLayoutDimension),
+                    height: maxLayoutDimension,
+                )
+                let fill = makeFill(pathSize: clampedPathSize)
+                let widthWasClamped = width <= 0 || width > maxLayoutDimension
+                if fill.isComplete,
+                   !widthWasClamped || fill.measuredSize.width < maxLayoutDimension / 2
+                {
+                    measurementFill = fill
+                    measuredSize = fill.measuredSize
+                    if !fill.hasSoftWrap {
+                        naturalSizeCache = fill.measuredSize
+                        naturalUnbrokenWidth = fill.unbrokenWidth
+                    }
+                } else {
+                    let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                        resolveFramesetter(),
+                        CFRange(location: 0, length: 0),
+                        nil,
+                        querySize,
+                        nil,
+                    )
+                    measuredSize = suggested
+                    if !widthWasClamped {
+                        let pathHeight = suggested.height <= maxLayoutDimension
+                            ? maxLayoutDimension
+                            : maxLayoutHeight
+                        var fullFill = makeFill(pathSize: CGSize(width: pathWidth, height: pathHeight))
+                        if !fullFill.isComplete, pathHeight < maxLayoutHeight {
+                            fullFill = makeFill(pathSize: CGSize(width: pathWidth, height: maxLayoutHeight))
+                        }
+                        adoptedFill = fullFill
+                    }
+                }
+            } else {
+                let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                    resolveFramesetter(),
+                    CFRange(location: 0, length: 0),
+                    nil,
+                    querySize,
+                    nil,
+                )
+                measuredSize = suggested
+                let pathHeight = suggested.height <= maxLayoutDimension
+                    ? maxLayoutDimension
+                    : maxLayoutHeight
+                var fullFill = makeFill(pathSize: CGSize(width: pathWidth, height: pathHeight))
+                if !fullFill.isComplete, pathHeight < maxLayoutHeight {
+                    fullFill = makeFill(pathSize: CGSize(width: pathWidth, height: maxLayoutHeight))
+                }
+                adoptedFill = fullFill
+            }
+
+            if let size = measuredSize {
+                suggestedSizeEntry = (input: querySize, output: size)
+                if width == .greatestFiniteMagnitude {
+                    naturalSizeCache = size
+                    naturalUnbrokenWidth = measurementFill?.unbrokenWidth
+                }
+            }
+            if hasHighlightAttributes, let fill = measurementFill ?? adoptedFill, fill.isComplete {
+                let containerWidth = width > 0 ? width : fill.pathSize.width
+                let templates = extractHighlightTemplates(
+                    from: fill,
+                    attributedString: snapshot,
+                    hasAttachmentAttribute: attachmentSnapshot.hasAttachmentAttribute,
+                    containerWidth: containerWidth,
+                )
+                fill.highlightCache.entry = CachedHighlightTemplates(
+                    containerWidth: containerWidth,
+                    templates: templates,
+                )
+            }
+        } else if !typesetsInPasses {
+            _ = resolveFramesetter()
+        }
+
+        return TextLabel.PreparedLayout(
+            attributedString: snapshot,
+            measuredWidth: measuredWidth,
+            measuredSize: measuredSize,
+            typesetString: typesetString,
+            framesetter: framesetter,
+            passFramesetters: passFramesetters,
+            measurementFill: measurementFill,
+            adoptedFill: adoptedFill,
+            suggestedSizeEntry: suggestedSizeEntry,
+            naturalSizeCache: naturalSizeCache,
+            naturalUnbrokenWidth: naturalUnbrokenWidth,
+            attachmentMetrics: attachmentSnapshot.metrics,
+            hasAttachmentAttribute: attachmentSnapshot.hasAttachmentAttribute,
+            hasHighlightAttributes: hasHighlightAttributes,
+            hasLineDrawingActions: hasLineDrawingActions,
+            usesFrameDerivedMeasurement: usesFrameDerivedMeasurement,
+            runDelegateLocations: runDelegateLocations,
+        )
+    }
+}
+
+public extension TextLabel {
+    /// Immutable, thread-safe CoreText typesetting computed ahead of time, on or off
+    /// the main thread.
+    ///
+    /// Prepare a layout in the background for a target width with
+    /// ``prepare(attributedString:fittingWidth:)``, read ``measuredSize`` there, and pass
+    /// the prepared layout to `TextLabelView.setPreparedLayout(_:)` or
+    /// `TextLabel.Layout(prepared:)` on the main actor. Measurement and layout on the main
+    /// thread then adopt the pre-built CoreText framesetter and lines without typesetting
+    /// the string again.
+    ///
+    /// One prepared layout can be handed to many views safely: each view still owns its
+    /// own independent `TextLabel.Layout` state (`containerSize`, `lineRenderer`,
+    /// `highlightRegions`) and never mutates the prepared snapshot.
+    final class PreparedLayout: @unchecked Sendable {
+        /// An immutable snapshot of the attributed string that was prepared.
+        public let attributedString: NSAttributedString
+
+        /// The width the text was measured and laid out for, or `nil` when no valid width
+        /// was supplied to ``prepare(attributedString:fittingWidth:)``.
+        public let measuredWidth: CGFloat?
+
+        /// The size measured at ``measuredWidth`` with unconstrained height, matching
+        /// `TextLabel.Layout.sizeThatFits(CGSize(width: measuredWidth, height: .greatestFiniteMagnitude))`,
+        /// or `nil` when ``measuredWidth`` is `nil`.
+        public let measuredSize: CGSize?
+
+        fileprivate let typesetString: NSAttributedString
+        fileprivate let framesetter: CTFramesetter?
+        fileprivate let passFramesetters: [NSRange: CTFramesetter]
+        fileprivate let measurementFill: FrameFill?
+        fileprivate let adoptedFill: FrameFill?
+        fileprivate let suggestedSizeEntry: (input: CGSize, output: CGSize)?
+        fileprivate let naturalSizeCache: CGSize?
+        fileprivate let naturalUnbrokenWidth: CGFloat?
+        fileprivate let attachmentMetrics: [AttachmentMetrics]
+        fileprivate let hasAttachmentAttribute: Bool
+        fileprivate let hasHighlightAttributes: Bool
+        fileprivate let hasLineDrawingActions: Bool
+        fileprivate let usesFrameDerivedMeasurement: Bool
+        fileprivate let runDelegateLocations: [Int]?
+
+        fileprivate init(
+            attributedString: NSAttributedString,
+            measuredWidth: CGFloat?,
+            measuredSize: CGSize?,
+            typesetString: NSAttributedString,
+            framesetter: CTFramesetter?,
+            passFramesetters: [NSRange: CTFramesetter],
+            measurementFill: FrameFill?,
+            adoptedFill: FrameFill?,
+            suggestedSizeEntry: (input: CGSize, output: CGSize)?,
+            naturalSizeCache: CGSize?,
+            naturalUnbrokenWidth: CGFloat?,
+            attachmentMetrics: [AttachmentMetrics],
+            hasAttachmentAttribute: Bool,
+            hasHighlightAttributes: Bool,
+            hasLineDrawingActions: Bool,
+            usesFrameDerivedMeasurement: Bool,
+            runDelegateLocations: [Int]?,
+        ) {
+            self.attributedString = attributedString
+            self.measuredWidth = measuredWidth
+            self.measuredSize = measuredSize
+            self.typesetString = typesetString
+            self.framesetter = framesetter
+            self.passFramesetters = passFramesetters
+            self.measurementFill = measurementFill
+            self.adoptedFill = adoptedFill
+            self.suggestedSizeEntry = suggestedSizeEntry
+            self.naturalSizeCache = naturalSizeCache
+            self.naturalUnbrokenWidth = naturalUnbrokenWidth
+            self.attachmentMetrics = attachmentMetrics
+            self.hasAttachmentAttribute = hasAttachmentAttribute
+            self.hasHighlightAttributes = hasHighlightAttributes
+            self.hasLineDrawingActions = hasLineDrawingActions
+            self.usesFrameDerivedMeasurement = usesFrameDerivedMeasurement
+            self.runDelegateLocations = runDelegateLocations
+        }
+
+        /// Prepares CoreText typesetting for `attributedString` on any thread.
+        ///
+        /// Pass a finite non-negative `fittingWidth` (or `0` / `.greatestFiniteMagnitude`
+        /// for unconstrained measurement) to also pre-measure and pre-build the CoreText
+        /// lines for that width. Passing `nil` prepares only the framesetter and attribute
+        /// metadata.
+        public static func prepare(
+            attributedString: NSAttributedString,
+            fittingWidth width: CGFloat? = nil,
+        ) -> TextLabel.PreparedLayout {
+            TextLabel.Layout.prepareArtifacts(for: attributedString, fittingWidth: width)
+        }
     }
 }

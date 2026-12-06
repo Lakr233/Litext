@@ -56,14 +56,68 @@ import QuartzCore
                 // string; rebuilding the framesetter for those costs a full measurement
                 // pass. Call `reloadTextLayout()` to force a rebuild when the string is
                 // unchanged but state a run delegate reads from is not.
-                guard !attributedText.isEqual(to: oldValue) else { return }
+                if attributedText === oldValue || attributedText.isEqual(to: oldValue) {
+                    if !textLayout.hasReusableTypesetting {
+                        if let prebuilt = pendingPrebuiltLayout {
+                            textLayout.adoptTypesetting(from: prebuilt)
+                        } else if let prepared = pendingPreparedLayout {
+                            textLayout.adoptPreparedLayout(prepared)
+                        }
+                    }
+                    return
+                }
                 resetInteractionForNewText(replacing: oldValue)
+                if let prebuilt = pendingPrebuiltLayout {
+                    TextLabel.Layout.cloningSource = prebuilt
+                    let layout = makeTextLayout(attributedText)
+                    TextLabel.Layout.cloningSource = nil
+                    if !layout.hasReusableTypesetting {
+                        layout.adoptTypesetting(from: prebuilt)
+                    }
+                    textLayout = layout
+                    return
+                }
+                if let prepared = pendingPreparedLayout {
+                    TextLabel.Layout.preparedSource = prepared
+                    let layout = makeTextLayout(attributedText)
+                    TextLabel.Layout.preparedSource = nil
+                    if !layout.hasReusableTypesetting {
+                        layout.adoptPreparedLayout(prepared)
+                    }
+                    textLayout = layout
+                    return
+                }
                 let layout = makeTextLayout(attributedText)
                 // Text that only changed near its end, as a streamed document does,
                 // typesets only the paragraphs that changed.
                 layout.reuseTypesetting(from: textLayout)
                 textLayout = layout
             }
+        }
+
+        /// Sets the label's text using typesetting from a pre-built `TextLabel.Layout`,
+        /// avoiding redundant CoreText framesetter creation and line breaking.
+        ///
+        /// The label still builds its own layout through `makeTextLayout(_:)` (preserving
+        /// subclass layout types such as `LTXAnimatableLabel`'s) and adopts only the
+        /// immutable CoreText caches from `layout`. Mutating `layout` or handing it to
+        /// another label afterwards never affects this label.
+        open func setTextLayout(_ layout: TextLabel.Layout) {
+            pendingPrebuiltLayout = layout
+            defer { pendingPrebuiltLayout = nil }
+            attributedText = layout.attributedString
+        }
+
+        /// Sets the label's text from a `TextLabel.PreparedLayout` computed ahead of time
+        /// (for example on a background thread), adopting its pre-built framesetter,
+        /// measurements and lines without running CoreText on the main thread.
+        ///
+        /// The label still builds its own independent layout through `makeTextLayout(_:)`,
+        /// so one prepared layout can be reused safely across multiple labels.
+        open func setPreparedLayout(_ prepared: TextLabel.PreparedLayout) {
+            pendingPreparedLayout = prepared
+            defer { pendingPreparedLayout = nil }
+            attributedText = prepared.attributedString
         }
 
         /// Drops interaction state that refers to the previous string.
@@ -78,11 +132,13 @@ import QuartzCore
         /// progress no longer taps a link when it ends: the link under it is new.
         private func resetInteractionForNewText(replacing oldText: NSAttributedString) {
             deactivateHighlightRegion()
-            NSObject.cancelPreviousPerformRequests(
-                withTarget: self,
-                selector: #selector(performContinuousStateReset),
-                object: nil,
-            )
+            if interactionState.hasPendingContinuousStateReset {
+                NSObject.cancelPreviousPerformRequests(
+                    withTarget: self,
+                    selector: #selector(performContinuousStateReset),
+                    object: nil,
+                )
+            }
             performContinuousStateReset()
             if isInteractionInProgress {
                 interactionState.isTapCancelled = true
@@ -405,6 +461,8 @@ import QuartzCore
 
         var interactionState = InteractionState()
         var flags = Flags()
+        private var pendingPrebuiltLayout: TextLabel.Layout?
+        private var pendingPreparedLayout: TextLabel.PreparedLayout?
 
         // MARK: - Initialization
 
@@ -442,9 +500,13 @@ import QuartzCore
                 #endif
 
                 if #available(iOS 17.0, tvOS 17.0, visionOS 1.0, *) {
-                    // Only colors follow the interface style, so the intrinsic size stays valid.
+                    // Only colors follow the interface style, so layout and intrinsic size stay valid.
                     registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
-                        self.invalidateTextLayout(invalidatesIntrinsicSize: false)
+                        self.setNeedsTextDisplay()
+                    }
+                    registerForTraitChanges([UITraitDisplayScale.self]) { (self: Self, _) in
+                        guard self.flags.laidOutDisplayScale != self.displayScale else { return }
+                        self.invalidateTextLayout(invalidatesIntrinsicSize: true)
                     }
                 }
             }
@@ -460,9 +522,13 @@ import QuartzCore
 
         public convenience init(frame: CGRect = .zero, attributedText: NSAttributedString) {
             self.init(frame: frame)
+            let initialLayout = textLayout
             self.attributedText = attributedText
-            textLayout = makeTextLayout(attributedText)
-            invalidateTextLayout()
+            if textLayout === initialLayout {
+                // `attributedText` was equal to the initial empty string, so `didSet` did not
+                // ask `makeTextLayout(_:)` for a subclass's layout type.
+                textLayout = makeTextLayout(self.attributedText)
+            }
         }
 
         @available(*, unavailable)
@@ -471,6 +537,7 @@ import QuartzCore
         }
 
         deinit {
+            let shouldCancelPerform = interactionState.hasPendingContinuousStateReset
             selectionLayer?.removeFromSuperlayer()
             pendingHighlightRemovalLayers.forEach { $0.removeFromSuperlayer() }
             if let activeHighlightRegion,
@@ -479,7 +546,9 @@ import QuartzCore
                 highlightLayer.removeFromSuperlayer()
             }
             NotificationCenter.default.removeObserver(self)
-            NSObject.cancelPreviousPerformRequests(withTarget: self)
+            if shouldCancelPerform {
+                NSObject.cancelPreviousPerformRequests(withTarget: self)
+            }
             #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(watchOS)
                 selectionHandleGrabGesture?.detachWhenLabelDeallocates()
                 selectionDismissGesture?.detachWhenLabelDeallocates()
@@ -541,13 +610,33 @@ import QuartzCore
             }
 
         #elseif canImport(AppKit)
-            /// Clears the selection the label holds and lays the text out again for the
-            /// new window. Overrides must call `super`.
+            /// Clears the selection the label holds, and lays the text out again when the
+            /// new window shows it at another display scale. Overrides must call `super`.
+            ///
+            /// A label that leaves its window, or comes back to one at the scale it was
+            /// laid out for, keeps its layout and the pixels already drawn. Appearance and
+            /// backing-scale changes reach the label through `viewDidChangeEffectiveAppearance`
+            /// and `viewDidChangeBackingProperties`.
             override open func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
                 clearSelectionHeldHere()
+                guard window != nil, flags.laidOutDisplayScale != displayScale else { return }
                 // No display request here: the pending layout pass issues one once the text
                 // layout matches the new geometry. See `TextLabelView.canDrawTextLayout`.
+                invalidateTextLayout()
+            }
+
+            /// Redraws the text when the effective appearance changes so dynamic colors
+            /// resolve against the new appearance without laying out again.
+            override open func viewDidChangeEffectiveAppearance() {
+                super.viewDidChangeEffectiveAppearance()
+                setNeedsTextDisplay()
+            }
+
+            /// Lays the text out again when the window moves to a display of another scale.
+            override open func viewDidChangeBackingProperties() {
+                super.viewDidChangeBackingProperties()
+                guard window != nil, flags.laidOutDisplayScale != displayScale else { return }
                 invalidateTextLayout()
             }
 
@@ -605,6 +694,8 @@ import QuartzCore
             /// Whether the selection menu showed when the touch began. A tap on the
             /// selection hides a menu that showed and shows one that did not.
             var wasSelectionMenuVisible: Bool = false
+            /// Whether a delayed `performContinuousStateReset` request is queued on the run loop.
+            var hasPendingContinuousStateReset: Bool = false
         }
 
         struct Flags {

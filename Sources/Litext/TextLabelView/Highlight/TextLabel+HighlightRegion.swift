@@ -14,7 +14,7 @@ public extension TextLabel {
     /// Only the layout creates regions, so the class is `final`.
     @MainActor
     final class HighlightRegion {
-        public enum Kind {
+        public enum Kind: Sendable {
             case link
             case attachment
         }
