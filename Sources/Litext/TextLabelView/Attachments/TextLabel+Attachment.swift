@@ -18,7 +18,7 @@ extension TextLabel {
     /// over the space CoreText reserves for it after each layout pass. One
     /// attachment, and so one view, can be shown by only one label at a time.
     @MainActor
-    open class Attachment {
+    open class Attachment: NSObject {
         /// The object replacement character an attachment occupies in the string.
         public static let replacementText = "\u{FFFC}"
 
@@ -66,8 +66,9 @@ extension TextLabel {
         #endif
 
         /// Creates an empty attachment. Set `size` before laying out text with it.
-        public init() {
+        override public init() {
             size = .zero
+            super.init()
         }
 
         #if !os(watchOS)
