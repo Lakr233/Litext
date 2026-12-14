@@ -257,7 +257,7 @@ import Testing
                     let drag = runInteraction {
                         $0.selectionRange = NSRange(location: 0, length: 5)
                         $0.selectionHandleDidBeginDrag(.end); $0.selectionHandleDidEndDrag(.end)
-                        weakHandle = $0.selectionHandleStart.map(WeakBox.init); #expect($0.selectedPlainText()?.isEmpty == false)
+                        weakHandle = WeakBox($0.selectionHandleStart); #expect($0.selectedPlainText()?.isEmpty == false)
                     }
                     #expect(await waitUntil { drag.value == nil } && weakHandle?.value == nil)
                 #endif

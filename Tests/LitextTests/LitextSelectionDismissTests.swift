@@ -12,7 +12,7 @@
     @MainActor
     @Suite(.serialized)
     struct SelectionDismissTests {
-        private func withScreen(_ body: (UIWindow, UIView) throws -> Void) rethrows {
+        private func withScreen(_ body: (UIWindow, UIView) throws -> Void) throws {
             let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 600)); TestWindows.keepAlive(window)
             let controller = UIViewController(); controller.view.frame = window.bounds
             window.rootViewController = controller; window.makeKeyAndVisible()
@@ -70,7 +70,9 @@
             try withScreen { window, screen in
                 let label = makeLabel(in: screen)
                 screen.addSubview(UIButton(frame: CGRect(x: 0, y: 500, width: 400, height: 60))); select(label)
-                #expect(try tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label) && tapDismisses(at: CGPoint(x: 200, y: 530), in: window, for: label) && !tapDismisses(at: label.convert(CGPoint(x: 10, y: 5), to: nil), in: window, for: label))
+                #expect(try tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label))
+                #expect(try tapDismisses(at: CGPoint(x: 200, y: 530), in: window, for: label))
+                #expect(try tapDismisses(at: label.convert(CGPoint(x: 10, y: 5), to: nil), in: window, for: label) == false)
 
                 for kind in [SelectionHandle.Kind.start, .end] {
                     #if !os(visionOS)
@@ -80,11 +82,12 @@
                     #endif
                     let rect = handle.convert(handle.bounds, to: nil)
                     let knob = CGPoint(x: rect.midX, y: kind == .start ? rect.minY - 10 : rect.maxY + 10)
-                    #expect(try !label.frame.contains(knob) && !tapDismisses(at: knob, in: window, for: label))
+                    #expect(!label.frame.contains(knob))
+                    #expect(try tapDismisses(at: knob, in: window, for: label) == false)
                 }
 
                 let overlay = UIView(frame: window.bounds); window.addSubview(overlay)
-                #expect(try !tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label)); overlay.removeFromSuperview()
+                #expect(try tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label) == false); overlay.removeFromSuperview()
             }
 
             try withScreen { window, screen in
@@ -94,7 +97,9 @@
                 }
                 let label = makeLabel(y: 100, in: transcript.view), other = makeLabel(y: 300, in: transcript.view)
                 other.isSelectable = false; select(label)
-                #expect(try tapDismisses(at: other.convert(CGPoint(x: 10, y: 5), to: nil), in: window, for: label) && tapDismisses(at: CGPoint(x: 200, y: 450), in: window, for: label) && tapDismisses(at: CGPoint(x: 200, y: 550), in: window, for: label))
+                #expect(try tapDismisses(at: other.convert(CGPoint(x: 10, y: 5), to: nil), in: window, for: label))
+                #expect(try tapDismisses(at: CGPoint(x: 200, y: 450), in: window, for: label))
+                #expect(try tapDismisses(at: CGPoint(x: 200, y: 550), in: window, for: label))
             }
         }
 
@@ -104,9 +109,13 @@
                 let field = UITextField(frame: CGRect(x: 20, y: 500, width: 360, height: 40))
                 screen.addSubview(field); select(label)
                 if #available(iOS 16.0, visionOS 1.0, *) {
-                    #expect(try tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label))
+                    let beforeMenu = try tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label)
+                    #expect(beforeMenu)
                     label.showSelectionMenuController()
-                    #expect(try label.isEditMenuVisible && !tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label) && !tapDismisses(at: CGPoint(x: 200, y: 520), in: window, for: label))
+                    #expect(label.isEditMenuVisible)
+                    let duringMenu1 = try tapDismisses(at: CGPoint(x: 200, y: 400), in: window, for: label)
+                    let duringMenu2 = try tapDismisses(at: CGPoint(x: 200, y: 520), in: window, for: label)
+                    #expect(!duringMenu1 && !duringMenu2)
                     NotificationCenter.default.post(name: UITextField.textDidBeginEditingNotification, object: field)
                     #expect(label.selectionRange == nil && dismissCount(on: window) == 0)
                     label.hideSelectionMenuController()
@@ -125,7 +134,9 @@
                 let upper = makeLabel(y: 100, in: screen), middle = makeLabel(y: 250, in: screen), lower = makeLabel(y: 400, in: screen)
                 let group = TextSelectionGroup(labels: [upper, middle, lower]), delegate = GroupDelegate(); group.delegate = delegate
                 upper.setSelectionRange(NSRange(location: 0, length: 5), presentsMenu: false)
-                #expect(try group.hasSelection && dismissCount(on: window) == 1 && !tapDismisses(at: lower.convert(CGPoint(x: 10, y: 5), to: nil), in: window, for: upper) && tapDismisses(at: CGPoint(x: 200, y: 580), in: window, for: upper))
+                #expect(group.hasSelection && dismissCount(on: window) == 1)
+                #expect(try tapDismisses(at: lower.convert(CGPoint(x: 10, y: 5), to: nil), in: window, for: upper) == false)
+                #expect(try tapDismisses(at: CGPoint(x: 200, y: 580), in: window, for: upper))
                 group.selectAll(); #expect(dismissCount(on: window) == 3)
                 let changes = delegate.changes
                 try #require(lower.selectionDismissGesture).dismiss()

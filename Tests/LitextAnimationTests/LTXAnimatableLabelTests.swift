@@ -235,16 +235,20 @@
             let insetExpected = pixelAligned(insetHost.animator.overdrawInsets.outset(strip(of: 0 ..< 1, in: insetHost.label)), scale: insetHost.label.backingScale)
             #expect(isNearlyEqual(insetLayer.frame, insetExpected) && insetLayer.frame.minX < 0 && insetLayer.frame.minY < 0 && insetLayer.frame.maxX > insetHost.label.bounds.width)
 
-            insetHost.animator.overdrawInsets = LTXInsets(all: 0.3)
-            insetHost.label.displayScaleOverride = 3
+            let scaleHost = makeHostedLabel()
+            scaleHost.animator.overdrawInsets = LTXInsets(all: 0.3)
+            scaleHost.set("Hello, world")
+            let scaleLayer = try #require(scaleHost.label.animationLayer)
+            let targetScale: CGFloat = scaleHost.label.backingScale == 3 ? 2 : 3
+            scaleHost.label.displayScaleOverride = targetScale
             #if canImport(UIKit)
-                insetHost.label.displayScaleDidChange()
+                scaleHost.label.displayScaleDidChange()
             #else
-                insetHost.label.viewDidChangeBackingProperties()
+                scaleHost.label.viewDidChangeBackingProperties()
             #endif
-            #expect(insetLayer.contentsScale == 3)
-            let scaled = pixelAligned(insetHost.animator.overdrawInsets.outset(strip(of: 0 ..< 1, in: insetHost.label)), scale: 3)
-            #expect(isNearlyEqual(insetHost.label.animationRegion, scaled) && isNearlyEqual(insetLayer.frame, scaled))
+            #expect(scaleLayer.contentsScale == targetScale)
+            let scaled = pixelAligned(scaleHost.animator.overdrawInsets.outset(strip(of: 0 ..< 1, in: scaleHost.label)), scale: targetScale)
+            #expect(isNearlyEqual(scaleHost.label.animationRegion, scaled) && isNearlyEqual(scaleLayer.frame, scaled))
         }
 
         @Test

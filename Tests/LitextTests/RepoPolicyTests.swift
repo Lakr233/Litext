@@ -4,9 +4,14 @@
 //
 
 import CoreGraphics
+import CoreText
 import Foundation
 @testable import Litext
+import QuartzCore
 import Testing
+#if canImport(UIKit) && !os(watchOS)
+    import UIKit
+#endif
 
 @MainActor
 @Suite("Repo policy invariants")
@@ -117,4 +122,50 @@ struct RepoPolicyTests {
         evictCoreTextLastTypesetAttributes()
         #expect(weakAttachment?.value == nil)
     }
+
+    @Test func `pass framesetters are reused across width changes and cleared on invalidateLayout`() {
+        let text = NSMutableAttributedString()
+        for i in 0 ..< 420 {
+            text.append(testText("Paragraph \(i) keeps multi-pass framesetter caching active across width changes. "))
+            if i.isMultiple(of: 12) {
+                appendAttachment(to: text, TextLabel.Attachment(size: CGSize(width: 14, height: 14)))
+            }
+            text.append(testText("\n"))
+        }
+        let layout = TextLabel.Layout(attributedString: text)
+        layout.containerSize = CGSize(width: 320, height: 100_000)
+        let before = layout.passFramesetters
+        #expect(!before.isEmpty)
+
+        layout.containerSize = CGSize(width: 220, height: 100_000)
+        let afterResize = layout.passFramesetters
+        #expect(afterResize.count == before.count)
+        for (range, fs) in before {
+            #expect(afterResize[range].map { $0 === fs } == true)
+        }
+
+        layout.invalidateLayout()
+        for (range, fs) in before {
+            #expect(layout.passFramesetters[range].map { $0 !== fs } ?? true)
+        }
+    }
+
+    #if canImport(UIKit) && !os(watchOS)
+        private final class PlainLayerSubclass: TextLabelView {
+            override class var layerClass: AnyClass {
+                CALayer.self
+            }
+        }
+
+        @Test func `subclass overriding layerClass never tiles and renders safely`() {
+            let window = makeTestWindow(size: CGSize(width: 360, height: 600))
+            TestWindows.keepAlive(window)
+            let label = PlainLayerSubclass(attributedText: testText(Array(repeating: "Tiled fallback line", count: 300).joined(separator: "\n")))
+            label.tiledDrawing = .init(threshold: 100)
+            label.frame = CGRect(x: 0, y: 0, width: 320, height: 6000)
+            window.addSubview(label)
+            label.layoutIfNeeded()
+            #expect(!label.isDrawingInTiles && label.tileLayers.isEmpty)
+        }
+    #endif
 }
