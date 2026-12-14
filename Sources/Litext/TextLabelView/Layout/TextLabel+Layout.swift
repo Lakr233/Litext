@@ -196,7 +196,7 @@ extension TextLabel {
             Self.cached(&cachedFramesetter) { CTFramesetterCreateWithAttributedString(typesetString) }
         }
 
-        private var passFramesetters: [NSRange: CTFramesetter] = [:]
+        private(set) var passFramesetters: [NSRange: CTFramesetter] = [:]
         private var typesettingSource: TypesettingSource?
         private var attachmentMetrics: [AttachmentMetrics] = []
         private var hasAttachmentAttribute = false
