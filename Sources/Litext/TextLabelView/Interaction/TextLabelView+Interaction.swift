@@ -1,10 +1,3 @@
-//
-//  TextLabelView+Interaction.swift
-//  Litext
-//
-//  Created by 秋星桥 on 3/26/25.
-//
-
 import Foundation
 
 #if !os(watchOS)
@@ -13,30 +6,16 @@ import Foundation
     private let kMultiClickTimeThreshold: TimeInterval = 0.25
 
     extension TextLabelView {
-        /// What a point in the label's own coordinates lands on, shared by UIKit
-        /// `point(inside:with:)` and AppKit `hitTest(_:)` so both platforms decide alike.
         enum HitTarget {
-            /// Outside the label's bounds.
-            case outside
-            /// Over an attachment view, which should receive the event itself.
-            case attachment
-            /// Over text the label handles: any text when selectable, otherwise a link.
-            case interactiveText
-            /// Inside the bounds but over nothing the label reacts to.
-            case passThrough
+            case outside, attachment, interactiveText, passThrough
         }
 
         func hitTarget(at localPoint: CGPoint) -> HitTarget {
-            if !bounds.contains(localPoint) {
-                return .outside
-            }
+            guard bounds.contains(localPoint) else { return .outside }
             if isLocationAboveAttachmentView(location: localPoint) {
                 return .attachment
             }
-            if isSelectable || linkRegion(at: localPoint) != nil {
-                return .interactiveText
-            }
-            return .passThrough
+            return isSelectable || linkRegion(at: localPoint) != nil ? .interactiveText : .passThrough
         }
 
         func setInteractionStateToBegin(initialLocation: CGPoint) {
@@ -50,29 +29,27 @@ import Foundation
         }
 
         func bumpClickCountIfWithinTimeGap() {
-            let currentTime = Date().timeIntervalSince1970
-            let isContinuousClick = currentTime - interactionState.lastClickTime <= kMultiClickTimeThreshold
-            interactionState.lastClickTime = currentTime
-            if isContinuousClick {
+            let now = Date().timeIntervalSince1970
+            if now - interactionState.lastClickTime <= kMultiClickTimeThreshold {
                 interactionState.clickCount += 1
             }
+            interactionState.lastClickTime = now
             scheduleContinuousStateReset()
         }
 
         func scheduleContinuousStateReset() {
             if interactionState.hasPendingContinuousStateReset {
-                NSObject.cancelPreviousPerformRequests(
-                    withTarget: self,
-                    selector: #selector(performContinuousStateReset),
-                    object: nil,
-                )
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(performContinuousStateReset), object: nil)
             }
             interactionState.hasPendingContinuousStateReset = true
-            perform(
-                #selector(performContinuousStateReset),
-                with: nil,
-                afterDelay: kMultiClickTimeThreshold,
-            )
+            perform(#selector(performContinuousStateReset), with: nil, afterDelay: kMultiClickTimeThreshold)
+        }
+
+        func cancelAndResetContinuousState() {
+            if interactionState.hasPendingContinuousStateReset {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(performContinuousStateReset), object: nil)
+            }
+            performContinuousStateReset()
         }
 
         @objc func performContinuousStateReset() {
@@ -82,11 +59,7 @@ import Foundation
         }
 
         func isTouchReallyMoved(_ point: CGPoint) -> Bool {
-            let distance = hypot(
-                point.x - interactionState.initialTouchLocation.x,
-                point.y - interactionState.initialTouchLocation.y,
-            )
-            return distance > kMinimalDistanceToMove
+            hypot(point.x - interactionState.initialTouchLocation.x, point.y - interactionState.initialTouchLocation.y) > kMinimalDistanceToMove
         }
     }
 

@@ -1,136 +1,93 @@
-//
-//  TextLabelView+Interaction@AppKit.swift
-//  Litext
-//
-//  Created by 秋星桥 on 3/26/25.
-//
+#if canImport(AppKit) && !targetEnvironment(macCatalyst)
 
-import Foundation
-
-#if canImport(UIKit)
-// UIKit interaction is handled in TextLabelView+Touches.swift
-#elseif canImport(AppKit)
     import AppKit
+    import AVFoundation
+    import SwiftUI
+    import Translation
 
-    /// Subclasses that override a mouse, key or hit-testing hook below must call
-    /// `super` for the events they do not consume, or selection and link clicks stop working.
     extension TextLabelView {
-        /// The cursor most recently applied by any label. Re-setting the same
-        /// cursor on every mouse event makes AppKit flicker, and nested labels
-        /// share the cursor, so deduplication must be global — a per-view cache
-        /// goes stale as soon as another label sets a different cursor.
+        // Shared across labels so nested labels do not flicker by re-setting the same cursor.
         fileprivate static var appliedCursor: NSCursor?
+        private static let pointerTrackingKey = "LitextPointerTracking"
+        private static let speechSynthesizer = AVSpeechSynthesizer()
+        private static var didRegisterServicesSendTypes = false
 
-        /// Whether the label takes key focus: only while it is selectable.
         override open var acceptsFirstResponder: Bool {
             isSelectable
         }
 
-        /// Handles ⌘C and ⌘A while the label is first responder, for hosts without
-        /// an Edit menu.
         override open func performKeyEquivalent(with event: NSEvent) -> Bool {
             guard window?.firstResponder === self, event.modifierFlags.contains(.command) else {
                 return super.performKeyEquivalent(with: event)
             }
-            let key = event.charactersIgnoringModifiers
-
-            // The Edit menu reaches `copy(_:)` and `selectAll(_:)` too; these keep the
-            // shortcuts working in a host without one.
-            if key == "c", hasCommandSelection {
+            switch event.charactersIgnoringModifiers {
+            case "c" where hasCommandSelection:
                 copy(nil)
                 return true
-            }
-
-            if key == "a", isSelectable {
+            case "a" where isSelectable:
                 selectAll()
                 return true
+            default: return false
             }
-            return false
         }
 
-        /// AppKit's own handling asks `menu(for:)` for the context menu.
         override open func rightMouseDown(with event: NSEvent) {
-            let location = convert(event.locationInWindow, from: nil)
-            setInteractionStateToBegin(initialLocation: location)
+            setInteractionStateToBegin(initialLocation: convert(event.locationInWindow, from: nil))
             defer { isInteractionInProgress = false }
             super.rightMouseDown(with: event)
         }
 
-        /// Starts a click, link press or selection, counting double and triple
-        /// clicks. Overrides must call `super`.
         override open func mouseDown(with event: NSEvent) {
-            if event.modifierFlags.contains(.control) {
-                // A control-click is a right click: AppKit shows `menu(for:)`.
+            guard !event.modifierFlags.contains(.control) else {
                 super.mouseDown(with: event)
                 return
             }
             let location = convert(event.locationInWindow, from: nil)
             setInteractionStateToBegin(initialLocation: location)
-
             if isSelectable || linkRegion(at: location) != nil {
                 window?.makeFirstResponder(self)
             }
-
             if isLocationAboveAttachmentView(location: location) {
                 interactionState.isForwardingToSuper = true
                 super.mouseDown(with: event)
                 return
             }
-
-            if activateLinkRegion(at: location) {
-                return
-            }
+            guard !activateLinkRegion(at: location) else { return }
 
             interactionState.clickCount = event.clickCount
-            if !isSelectable {
-                // Hit-testing normally routes these clicks past the label. When one arrives
-                // anyway, hand the whole sequence to the next responder so it gets a
-                // matching mouseDragged and mouseUp.
+            guard isSelectable else {
                 interactionState.isForwardingToSuper = true
                 super.mouseDown(with: event)
                 return
             }
-
             if interactionState.clickCount <= 1 {
-                // A click clears the selection, inside it too, as in the system text views.
                 clearSelection()
-            } else if interactionState.clickCount == 2 {
-                if let index = characterIndexAtPoint(location) {
-                    selectWordAtIndex(index)
-                }
             } else if let index = characterIndexAtPoint(location) {
-                selectLineAtIndex(index)
+                if interactionState.clickCount == 2 {
+                    selectWordAtIndex(index)
+                } else {
+                    selectLineAtIndex(index)
+                }
             }
         }
 
-        /// Extends a selection drag. Overrides must call `super`.
-        ///
-        /// - Important: Performance-sensitive: this runs for every drag event, and
-        ///   each one hit-tests the text to place the selection end.
         override open func mouseDragged(with event: NSEvent) {
             if interactionState.isForwardingToSuper {
                 super.mouseDragged(with: event)
                 return
             }
             let location = convert(event.locationInWindow, from: nil)
-
             guard isTouchReallyMoved(location) else { return }
-
             deactivateHighlightRegion()
-
             if interactionState.isFirstMove {
                 interactionState.isFirstMove = false
                 selectionRange = nil
             }
-
-            if isSelectable {
-                updateSelectionRange(withLocation: location)
-                reportSelectionDrag(at: location)
-            }
+            guard isSelectable else { return }
+            updateSelectionRange(withLocation: location)
+            reportSelectionDrag(at: location)
         }
 
-        /// Finishes a click: taps a link or attachment under it. Overrides must
-        /// call `super`.
         override open func mouseUp(with event: NSEvent) {
             isInteractionInProgress = false
             defer { deactivateHighlightRegion() }
@@ -140,152 +97,62 @@ import Foundation
                 return
             }
             let location = convert(event.locationInWindow, from: nil)
-
-            guard !isTouchReallyMoved(location), !interactionState.isTapCancelled else { return }
-
-            if let region = highlightRegionForTap(at: location) {
-                delegate?.textLabelView(self, didTapHighlightRegion: region, at: location)
-            }
+            guard !isTouchReallyMoved(location), !interactionState.isTapCancelled,
+                  let region = highlightRegion(at: location)
+            else { return }
+            delegate?.textLabelView(self, didTapHighlightRegion: region, at: location)
         }
 
-        /// Claims points over links, and over any text while selectable; elsewhere
-        /// clicks reach the views behind, and over an attachment view that view.
-        ///
-        /// - Important: Performance-sensitive: AppKit asks on every mouse event.
-        ///   The test walks the attachment views and the link rects, never typesetting.
         override open func hitTest(_ point: NSPoint) -> NSView? {
-            // AppKit hands hitTest the point in the superview's coordinate
-            // space; local geometry (bounds, attachment frames, highlight
-            // regions) can only be tested after converting. Skipping the
-            // conversion makes a label nested at a non-zero origin — e.g.
-            // inside another label's attachment view — mouse-transparent.
-            let localPoint = superview.map { convert(point, from: $0) } ?? point
-            switch hitTarget(at: localPoint) {
-            case .outside:
-                return nil
-            case .attachment:
-                // `super` expects the original, superview-space point.
-                return super.hitTest(point)
-            case .interactiveText:
-                return self
+            switch hitTarget(at: superview.map { convert(point, from: $0) } ?? point) {
+            case .outside: return nil
+            case .attachment: return super.hitTest(point)
+            case .interactiveText: return self
             case .passThrough:
-                // Like `point(inside:with:)` on UIKit, a non-selectable label lets clicks
-                // away from its links reach the view behind it. A subview that claims the
-                // point still receives it.
                 let hit = super.hitTest(point)
                 return hit === self ? nil : hit
             }
         }
 
-        /// Tracks the pointer over the visible bounds to keep the cursor right.
-        /// Overrides must call `super`.
-        ///
-        /// - Important: Performance-sensitive: AppKit calls this whenever the
-        ///   label's frame or anything above it changes, so on every step of
-        ///   a window resize. The area follows the visible rect by itself and
-        ///   is added once, not rebuilt each time.
         override open func updateTrackingAreas() {
             super.updateTrackingAreas()
-            guard !trackingAreas.contains(where: Self.isPointerTrackingArea) else { return }
-
-            // .cursorUpdate lets this view own cursor changes; without it AppKit
-            // resets the cursor to arrow between our mouseMoved updates, which
-            // reads as flickering between the arrow and the I-beam.
-            let trackingArea = NSTrackingArea(
-                rect: .zero,
-                options: Self.pointerTrackingOptions,
-                owner: self,
-                userInfo: [Self.pointerTrackingKey: true],
-            )
-            addTrackingArea(trackingArea)
+            guard !trackingAreas.contains(where: { $0.userInfo?[Self.pointerTrackingKey] as? Bool == true }) else { return }
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: [Self.pointerTrackingKey: true]))
         }
 
-        private static let pointerTrackingKey = "LitextPointerTracking"
-
-        private static let pointerTrackingOptions: NSTrackingArea.Options = [
-            .mouseEnteredAndExited,
-            .mouseMoved,
-            .cursorUpdate,
-            .activeInKeyWindow,
-            .inVisibleRect,
-        ]
-
-        /// The area `updateTrackingAreas()` adds, told apart from any a
-        /// subclass adds.
-        private static func isPointerTrackingArea(_ area: NSTrackingArea) -> Bool {
-            area.userInfo?[pointerTrackingKey] as? Bool == true
-        }
-
-        /// Shows the I-beam over selectable text and the pointing hand over links.
         override open func cursorUpdate(with event: NSEvent) {
-            // Intentionally not calling super: it would reset to the arrow cursor.
-            let point = convert(event.locationInWindow, from: nil)
-            applyCursor(desiredCursor(at: point))
+            // Do not call super; it would reset to the arrow cursor.
+            updateCursor(for: event)
         }
 
-        /// Updates the cursor for the point entered.
         override open func mouseEntered(with event: NSEvent) {
             super.mouseEntered(with: event)
-            let point = convert(event.locationInWindow, from: nil)
-            applyCursor(desiredCursor(at: point))
+            updateCursor(for: event)
         }
 
-        /// Restores the arrow cursor.
         override open func mouseExited(with event: NSEvent) {
             super.mouseExited(with: event)
             applyCursor(.arrow)
             Self.appliedCursor = nil
         }
 
-        /// Updates the cursor for the point under it.
-        ///
-        /// - Important: Performance-sensitive: this runs for every pointer move
-        ///   over the label, and hit-tests the links each time.
         override open func mouseMoved(with event: NSEvent) {
             super.mouseMoved(with: event)
+            updateCursor(for: event)
+        }
+
+        private func updateCursor(for event: NSEvent) {
             let point = convert(event.locationInWindow, from: nil)
-            applyCursor(desiredCursor(at: point))
-        }
-
-        /// Resolves which cursor the point deserves, or `nil` when another view
-        /// owns the cursor at that location. The whole label surface is
-        /// treated as text (like NSTextView) instead of hit-testing individual
-        /// glyph rects — per-glyph tests alternate between hit and miss while the
-        /// pointer moves, which flickered between the arrow and the I-beam.
-        private func desiredCursor(at point: CGPoint) -> NSCursor? {
+            let cursor: NSCursor?
             if isLocationAboveAttachmentView(location: point) {
-                // A nested TextLabelView runs this same tracking-area logic for
-                // its own surface; applying .arrow from here would fight it.
-                if nestedTextLabelView(at: point) != nil {
-                    return nil
+                let overNested = attachmentViews.contains {
+                    $0.frame.contains(point) && ($0.hitTest(point).map { sequence(first: $0, next: \.superview).contains { $0 is TextLabelView } } ?? false)
                 }
-                return .arrow
+                cursor = overNested ? nil : .arrow
+            } else {
+                cursor = linkRegion(at: point) != nil ? .pointingHand : isSelectable ? .iBeam : .arrow
             }
-            if linkRegion(at: point) != nil {
-                return .pointingHand
-            }
-            if isSelectable {
-                return .iBeam
-            }
-            return .arrow
-        }
-
-        /// The label (if any) that would receive mouse events inside an
-        /// attachment view under the given point in local coordinates.
-        private func nestedTextLabelView(at point: CGPoint) -> TextLabelView? {
-            for view in attachmentViews where view.frame.contains(point) {
-                // NSView.hitTest expects the point in the receiver's superview
-                // coordinates — attachment views are direct subviews, so the
-                // local point is already in the right space.
-                var hit = view.hitTest(point)
-                while let current = hit {
-                    if let label = current as? TextLabelView {
-                        return label
-                    }
-                    hit = current.superview
-                }
-            }
-            return nil
+            applyCursor(cursor)
         }
 
         private func applyCursor(_ cursor: NSCursor?) {
@@ -298,5 +165,217 @@ import Foundation
         @objc public func copyAction(_ sender: Any?) {
             copy(sender)
         }
+
+        // MARK: - Context Menu
+
+        private static func menuItem(_ title: String, action: Selector?) -> NSMenuItem {
+            NSMenuItem(title: title, action: action, keyEquivalent: "")
+        }
+
+        private static func makeMenu(_ items: [NSMenuItem]) -> NSMenu {
+            let menu = NSMenu()
+            items.forEach(menu.addItem)
+            return menu
+        }
+
+        override open func menu(for event: NSEvent) -> NSMenu? {
+            let point = convert(event.locationInWindow, from: nil)
+            if !selectionContains(point), let linkURL = linkRegion(at: point)?.linkURL {
+                selectedLinkForMenuAction = linkURL
+                return Self.makeMenu([
+                    Self.menuItem(LocalizedText.openLink, action: #selector(openLink(_:))),
+                    Self.menuItem(LocalizedText.copyLink, action: #selector(copyLink(_:))),
+                ])
+            }
+            guard isSelectable, !secondaryClickPassesThrough(at: point) else { return super.menu(for: event) }
+            if !selectionContains(point), let index = characterIndexAtPoint(point) {
+                selectWordAtIndex(index)
+            }
+            guard let range = selectionRange, range.length > 0,
+                  let text = commandSelectedText()?.string, !text.isEmpty
+            else { return super.menu(for: event) }
+
+            window?.makeFirstResponder(self)
+            if !Self.didRegisterServicesSendTypes {
+                Self.didRegisterServicesSendTypes = true
+                NSApp.registerServicesMenuSendTypes([.string, .rtf], returnTypes: [])
+            }
+            let menu = selectionMenu(for: text)
+            if let selectionGroup {
+                return selectionGroup.delegate?.textSelectionGroup(selectionGroup, menu: menu, event: event) ?? menu
+            }
+            return delegate?.textLabelView(self, menu: menu, forSelection: range, event: event) ?? menu
+        }
+
+        private func selectionMenu(for text: String) -> NSMenu {
+            let title = Self.menuTitleQuote(for: text)
+            var items = [Self.menuItem(String(format: LocalizedText.lookUp, title), action: #selector(lookUpSelection(_:)))]
+            if #available(macOS 14.4, *) {
+                items.append(Self.menuItem(String(format: LocalizedText.translate, title), action: #selector(translateSelection(_:))))
+            }
+            items += [
+                .separator(),
+                Self.menuItem(LocalizedText.copy, action: #selector(copy(_:))),
+                .separator(),
+                shareMenuItem(for: text),
+                .separator(),
+                speechMenuItem(),
+            ]
+            return Self.makeMenu(items)
+        }
+
+        static func menuTitleQuote(for text: String) -> String {
+            let words = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return words.count > 30 ? words.prefix(30).trimmingCharacters(in: .whitespaces) + "…" : words
+        }
+
+        @objc private func lookUpSelection(_: Any?) {
+            guard let range = selectionRange, let text = commandSelectedText(),
+                  let origin = textLayout.baselineOrigin(at: range.location)
+            else { return }
+            let point = viewRect(fromLayoutRect: CGRect(origin: origin, size: .zero)).origin
+            guard canPresentSelectionUI(from: CGRect(origin: point, size: .zero)) else { return }
+            showDefinition(for: text, at: point)
+        }
+
+        override open func quickLook(with event: NSEvent) {
+            let string = textLayout.attributedString
+            guard let index = characterIndexAtPoint(convert(event.locationInWindow, from: nil)),
+                  case let wordRange = (string.string as NSString).rangeOfWord(at: index),
+                  wordRange.location != NSNotFound, wordRange.length > 0,
+                  let origin = textLayout.baselineOrigin(at: wordRange.location)
+            else {
+                super.quickLook(with: event)
+                return
+            }
+            showDefinition(for: string.attributedSubstring(from: wordRange), at: viewRect(fromLayoutRect: CGRect(origin: origin, size: .zero)).origin)
+        }
+
+        @available(macOS 14.4, *)
+        @objc private func translateSelection(_: Any?) {
+            guard let range = selectionRange, let text = commandSelectedText()?.string, !text.isEmpty,
+                  let anchor = textLayout.rects(for: range).first,
+                  canPresentSelectionUI(from: viewRect(fromLayoutRect: anchor))
+            else { return }
+            subviews.filter { $0 is TranslationAnchorView }.forEach { $0.removeFromSuperview() }
+            let host = TranslationAnchorView(rootView: TranslationPopoverAnchor(text: text))
+            host.rootView.onDismiss = { [weak host] in host?.removeFromSuperview() }
+            host.frame = viewRect(fromLayoutRect: anchor)
+            addSubview(host)
+        }
+
+        private func shareMenuItem(for text: String) -> NSMenuItem {
+            if #available(macOS 13.0, *) {
+                return NSSharingServicePicker(items: [text]).standardShareMenuItem
+            }
+            let item = Self.menuItem(LocalizedText.shareEllipsis, action: nil)
+            let submenu = Self.makeMenu(NSSharingService.sharingServices(forItems: [text]).map { service in
+                let serviceItem = Self.menuItem(service.menuItemTitle, action: #selector(performShareService(_:)))
+                serviceItem.image = service.image
+                serviceItem.representedObject = service
+                return serviceItem
+            })
+            item.submenu = submenu
+            item.isEnabled = !submenu.items.isEmpty
+            return item
+        }
+
+        @objc private func performShareService(_ sender: NSMenuItem) {
+            guard let service = sender.representedObject as? NSSharingService,
+                  let text = commandSelectedText()?.string
+            else { return }
+            service.perform(withItems: [text])
+        }
+
+        private func speechMenuItem() -> NSMenuItem {
+            let item = Self.menuItem(LocalizedText.speech, action: nil)
+            item.submenu = Self.makeMenu([
+                Self.menuItem(LocalizedText.startSpeaking, action: #selector(startSpeaking(_:))),
+                Self.menuItem(LocalizedText.stopSpeaking, action: #selector(stopSpeaking(_:))),
+            ])
+            return item
+        }
+
+        /// Speaks the selection, or the whole text when nothing is selected.
+        @objc open func startSpeaking(_: Any?) {
+            let text = commandSelectedText()?.string ?? attributedText.string
+            guard !text.isEmpty else { return }
+            Self.speechSynthesizer.stopSpeaking(at: .immediate)
+            Self.speechSynthesizer.speak(AVSpeechUtterance(string: text))
+        }
+
+        /// Stops speech started by `startSpeaking(_:)`.
+        @objc open func stopSpeaking(_: Any?) {
+            Self.speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+
+        @objc func copyLink(_: Any?) {
+            guard let url = selectedLinkForMenuAction else { return }
+            writeToPasteboard(url.absoluteString)
+        }
+
+        @objc func openLink(_: Any?) {
+            guard let url = selectedLinkForMenuAction else { return }
+            NSWorkspace.shared.open(url)
+        }
     }
+
+    extension TextLabelView: NSMenuItemValidation, @preconcurrency NSServicesMenuRequestor {
+        /// Copies the selection.
+        @objc open func copy(_: Any?) {
+            copySelectionOrNestedSelection()
+        }
+
+        /// Selects the whole text.
+        override open func selectAll(_: Any?) {
+            selectAll()
+        }
+
+        open func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            switch menuItem.action {
+            case #selector(copy(_:)): hasCommandSelection
+            case #selector(selectAll(_:)): selectAllRange() != nil
+            case #selector(stopSpeaking(_:)): Self.speechSynthesizer.isSpeaking
+            default: true
+            }
+        }
+
+        override open func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? {
+            returnType == nil && (sendType == nil || sendType == .string || sendType == .rtf) && hasCommandSelection
+                ? self : super.validRequestor(forSendType: sendType, returnType: returnType)
+        }
+
+        public func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+            guard let text = commandSelectedText(), text.length > 0 else { return false }
+            pboard.clearContents()
+            let wroteString = types.contains(.string) && pboard.setString(text.string, forType: .string)
+            let wroteRTF = types.contains(.rtf) && ((try? text.data(from: NSRange(location: 0, length: text.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])).map { pboard.setData($0, forType: .rtf) } ?? false)
+            return wroteString || wroteRTF
+        }
+    }
+
+    @available(macOS 14.4, *)
+    private final class TranslationAnchorView: NSHostingView<TranslationPopoverAnchor> {
+        override func hitTest(_: NSPoint) -> NSView? {
+            nil
+        }
+    }
+
+    @available(macOS 14.4, *)
+    private struct TranslationPopoverAnchor: View {
+        let text: String
+        var onDismiss: () -> Void = {}
+        @State private var isPresented = false
+
+        var body: some View {
+            Color.clear
+                .translationPresentation(isPresented: $isPresented, text: text)
+                .onAppear { isPresented = true }
+                .onChange(of: isPresented) { _, presented in
+                    guard !presented else { return }
+                    onDismiss()
+                }
+        }
+    }
+
 #endif

@@ -1,41 +1,23 @@
-//
-//  Created by Litext Team.
-//  Copyright (c) 2025 Litext Team. All rights reserved.
-//
-
-import CoreGraphics
-import Foundation
-
-#if canImport(UIKit) && !os(watchOS)
-    import UIKit
-#elseif canImport(AppKit)
-    import AppKit
-#endif
-
 #if !os(watchOS)
 
-    /// Labels that share one selection, such as the cells of a table.
-    ///
-    /// A drag or a selection handle that leaves one member continues into the member
-    /// under the pointer, and the menu, Copy, Look Up, Translate and Share act on the
-    /// text of every member in the selection, joined by `separator`.
-    ///
-    /// The order of `labels` is the reading order: a selection runs from its start in
-    /// one member through every member between to its end in another, whatever their
-    /// positions on screen. A table lists its cells row by row.
-    ///
-    /// The group holds its labels weakly and each label holds its group, so the host
-    /// only needs to keep the labels alive. Selecting text in a label outside the group
-    /// clears the group's selection, as it clears any other label's.
+    import CoreGraphics
+    import Foundation
+
+    #if canImport(UIKit)
+        import UIKit
+    #elseif canImport(AppKit)
+        import AppKit
+    #endif
+
+    /// Coordinates one selection spanning multiple `TextLabelView` instances in reading order.
     @MainActor
     public final class TextSelectionGroup {
-        /// The part of the selection in one label.
+        /// The selected range within one member label.
         public struct Segment {
             public let label: TextLabelView
             public let range: NSRange
         }
 
-        /// A caret position: a text index in the member at `member`.
         struct Position: Comparable {
             var member: Int
             var offset: Int
@@ -50,72 +32,61 @@ import Foundation
             var end: Position
         }
 
-        private final class WeakLabel {
+        private struct WeakLabel {
             weak var label: TextLabelView?
-
-            init(_ label: TextLabelView) {
-                self.label = label
-            }
         }
 
         private var members: [WeakLabel] = [] {
             didSet {
                 memberIndices = Dictionary(
-                    members.enumerated().compactMap { index, box in
-                        box.label.map { (ObjectIdentifier($0), index) }
-                    },
+                    members.enumerated().compactMap { index, box in box.label.map { (ObjectIdentifier($0), index) } },
                     uniquingKeysWith: { first, _ in first },
                 )
             }
         }
 
-        /// Each member's index, so a lookup does not walk the members: every member
-        /// asks for its own while the selection updates.
         private var memberIndices: [ObjectIdentifier: Int] = [:]
         private(set) var selection: Selection?
 
-        #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(watchOS) && !os(visionOS)
+        #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(visionOS)
             var systemSelectionDisplayStorage: AnyObject?
         #endif
 
-        /// The text put between the parts of two adjacent members in copied text, and
-        /// in the text the menu commands read. The default is a line break; a table
-        /// would use a tab between cells of a row and a line break between rows.
+        /// Separator inserted between adjacent members in copied text (default: `"\n"`).
         public var separator: (_ previous: TextLabelView, _ next: TextLabelView) -> String = { _, _ in "\n" }
-
         public weak var delegate: TextSelectionGroupDelegate?
 
         public init(labels: [TextLabelView] = []) {
             self.labels = labels
         }
 
-        /// The member labels in reading order. Assigning clears the selection, moves
-        /// each label out of any group it was in, and clears the label's own selection.
-        /// A label listed twice joins once, at its first place.
+        /// The member labels in reading order. Reassigning clears existing selections.
         public var labels: [TextLabelView] {
             get { members.compactMap(\.label) }
             set {
                 clearSelection()
-                #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(watchOS) && !os(visionOS)
+                #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(visionOS)
                     if #available(iOS 17.0, *) {
                         (systemSelectionDisplayStorage as? SystemSelectionDisplay)?.detach()
                     }
                     systemSelectionDisplayStorage = nil
                 #endif
-                for old in labels where !newValue.contains(where: { $0 === old }) {
-                    old.selectionGroup = nil
-                }
+                labels.filter { old in !newValue.contains { $0 === old } }.forEach { $0.selectionGroup = nil }
                 for label in newValue where label.selectionGroup !== self {
-                    label.selectionGroup?.remove(label)
+                    if let oldGroup = label.selectionGroup, let idx = oldGroup.index(of: label) {
+                        oldGroup.clearSelection()
+                        oldGroup.members.remove(at: idx)
+                        label.selectionGroup = nil
+                    }
                     label.clearSelection()
                     label.selectionGroup = self
                 }
                 var seen = Set<ObjectIdentifier>()
-                members = newValue.filter { seen.insert(ObjectIdentifier($0)).inserted }.map(WeakLabel.init)
+                members = newValue.filter { seen.insert(ObjectIdentifier($0)).inserted }.map { WeakLabel(label: $0) }
             }
         }
 
-        /// The selection, one segment per member that has selected text, in order.
+        /// Selected segments in reading order, one per member with selected text.
         public var selectedSegments: [Segment] {
             guard let selection else { return [] }
             return (selection.start.member ... selection.end.member).compactMap { member in
@@ -137,14 +108,12 @@ import Foundation
             setSelection(entireSelection, presentsMenu: true)
         }
 
-        /// The selected text of every member, joined by `separator`, with attachments
-        /// in their text form.
+        /// Selected text across all members, joined by `separator`, with attachment representations applied.
         public func selectedAttributedText() -> NSAttributedString? {
             guard let selection else { return nil }
             let result = NSMutableAttributedString()
             var previous: TextLabelView?
-            for member in selection.start.member ... selection.end.member {
-                guard let label = memberLabel(at: member), label.isSelectable else { continue }
+            for label in (selection.start.member ... selection.end.member).compactMap(memberLabel) where label.isSelectable {
                 if let previous {
                     result.append(NSAttributedString(string: separator(previous, label)))
                 }
@@ -163,23 +132,15 @@ import Foundation
         /// Copies the selected text to the pasteboard and returns it.
         @discardableResult
         public func copySelection() -> NSAttributedString {
-            guard let text = selectedAttributedText(), let label = selectedSegments.first?.label else {
-                return .init()
-            }
+            guard let text = selectedAttributedText(), let label = selectedSegments.first?.label else { return .init() }
             label.writeToPasteboard(text.string)
             return text
         }
-    }
 
-    // MARK: - Members
+        // MARK: - Internal
 
-    extension TextSelectionGroup {
         func index(of label: TextLabelView) -> Int? {
-            // The identifier of a released member can come back for a new object, so
-            // the box must still hold this label.
-            guard let index = memberIndices[ObjectIdentifier(label)], members[index].label === label else {
-                return nil
-            }
+            guard let index = memberIndices[ObjectIdentifier(label)], members[index].label === label else { return nil }
             return index
         }
 
@@ -187,47 +148,22 @@ import Foundation
             members.indices.contains(member) ? members[member].label : nil
         }
 
-        func remove(_ label: TextLabelView) {
-            guard let index = index(of: label) else { return }
-            clearSelection()
-            members.remove(at: index)
-            label.selectionGroup = nil
-        }
-
-        /// The length of a member's text, or zero for a member that is not selectable,
-        /// which the selection passes over.
         private func length(of member: Int) -> Int {
             guard let label = memberLabel(at: member), label.isSelectable else { return 0 }
             return label.attributedText.length
         }
 
-        /// The selection of every selectable member's whole text, or nil when they
-        /// have no text.
         private var entireSelection: Selection? {
-            guard let last = members.indices.last else { return nil }
-            return normalizedSelection(
-                from: Position(member: 0, offset: 0),
-                to: Position(member: last, offset: length(of: last)),
-            )
+            members.indices.last.flatMap { normalizedSelection(from: Position(member: 0, offset: 0), to: Position(member: $0, offset: length(of: $0))) }
         }
 
-        /// The members a selection covers.
-        private func memberSpan(of selection: Selection?) -> ClosedRange<Int>? {
-            selection.map { $0.start.member ... $0.end.member }
-        }
-
-        /// The part of `selection` in `member`, or nil when it has no selected text.
         func part(of member: Int, in selection: Selection) -> NSRange? {
             guard (selection.start.member ... selection.end.member).contains(member) else { return nil }
             let lower = member == selection.start.member ? selection.start.offset : 0
             let upper = member == selection.end.member ? selection.end.offset : length(of: member)
-            guard upper > lower else { return nil }
-            return NSRange(location: lower, length: upper - lower)
+            return upper > lower ? NSRange(location: lower, length: upper - lower) : nil
         }
 
-        /// The ordered selection between two positions, with ends that sit at the edge
-        /// of a member moved into the next one, so the first and last members always
-        /// have selected text. Nil when the positions select nothing.
         func normalizedSelection(from anchor: Position, to focus: Position) -> Selection? {
             var start = min(anchor, focus)
             var end = max(anchor, focus)
@@ -237,11 +173,9 @@ import Foundation
             while end.member > start.member, end.offset <= 0 {
                 end = Position(member: end.member - 1, offset: length(of: end.member - 1))
             }
-            guard start < end else { return nil }
-            return Selection(start: start, end: end)
+            return start < end ? Selection(start: start, end: end) : nil
         }
 
-        /// The member the selection ends in, which shows the menu.
         var menuLabel: TextLabelView? {
             selection.flatMap { memberLabel(at: $0.end.member) }
         }
@@ -250,38 +184,23 @@ import Foundation
             guard let selection, let member = index(of: label) else { return false }
             return member == (isStart ? selection.start.member : selection.end.member)
         }
-    }
 
-    // MARK: - Changing the selection
-
-    extension TextSelectionGroup {
-        /// Replaces the selection and gives every member it touched, before or after,
-        /// its new part. With `presentsMenu`, the last member shows the menu and the
-        /// labels outside the group drop their selections.
         func setSelection(_ newValue: Selection?, presentsMenu: Bool) {
             let oldValue = selection
-            if newValue != oldValue {
-                selection = newValue
-                // Redraw only the members whose part changed and those that show or
-                // showed a handle; a drag keeps the members in the middle unchanged.
-                var affected = Set<Int>()
-                for covered in [memberSpan(of: oldValue), memberSpan(of: newValue)].compactMap(\.self) {
-                    affected.formUnion(covered)
-                }
-                let handleMembers = Set([oldValue, newValue].compactMap(\.self).flatMap { [$0.start.member, $0.end.member] })
-                for member in affected.sorted() {
-                    guard let label = memberLabel(at: member) else { continue }
-                    let newPart = newValue.flatMap { part(of: member, in: $0) }
-                    if newPart == label.selectionRange, !handleMembers.contains(member) {
-                        continue
-                    }
+            guard newValue != oldValue else { return }
+            selection = newValue
+
+            let bounds = [oldValue, newValue].compactMap(\.self)
+            let affected = bounds.reduce(into: Set<Int>()) { $0.formUnion($1.start.member ... $1.end.member) }
+            let handleMembers = Set(bounds.flatMap { [$0.start.member, $0.end.member] })
+            for member in affected.sorted() {
+                guard let label = memberLabel(at: member) else { continue }
+                let newPart = newValue.flatMap { part(of: member, in: $0) }
+                if newPart != label.selectionRange || handleMembers.contains(member) {
                     label.applyGroupSegment(newPart)
                 }
-                delegate?.textSelectionGroupDidChangeSelection(self)
             }
-            // Like a label's own selection, an unchanged one presents nothing, so a drag
-            // that stays within one character does not broadcast on every event.
-            guard newValue != oldValue else { return }
+            delegate?.textSelectionGroupDidChangeSelection(self)
             if newValue == nil {
                 hideMenu()
             } else if presentsMenu {
@@ -289,95 +208,51 @@ import Foundation
             }
         }
 
-        /// Selects `range` in one member only, as a tap or a double tap in it does.
         func select(_ range: NSRange?, in label: TextLabelView, presentsMenu: Bool) {
-            guard let member = index(of: label),
-                  let range = NSRange.sanitized(range, within: label.attributedText.length)
-            else {
+            guard let member = index(of: label), let range = NSRange.sanitized(range, within: label.attributedText.length) else {
                 clearSelection()
                 return
             }
-            setSelection(
-                normalizedSelection(
-                    from: Position(member: member, offset: range.location),
-                    to: Position(member: member, offset: NSMaxRange(range)),
-                ),
-                presentsMenu: presentsMenu,
-            )
+            setSelection(normalizedSelection(from: .init(member: member, offset: range.location), to: .init(member: member, offset: NSMaxRange(range))), presentsMenu: presentsMenu)
         }
 
-        /// The member and text index nearest `point`, in window coordinates: in the
-        /// visible member that contains the point, or else the nearest one.
         func position(atWindowPoint point: CGPoint) -> Position? {
-            var nearest: (member: Int, distance: CGFloat)?
-            for (member, box) in members.enumerated() {
-                guard let label = box.label, label.isSelectable, label.window != nil, !label.isHidden else {
-                    continue
-                }
+            let nearest = members.enumerated().compactMap { member, box -> (Int, TextLabelView, CGPoint, CGFloat)? in
+                guard let label = box.label, label.isSelectable, label.window != nil, !label.isHidden else { return nil }
                 let local = label.convert(point, from: nil)
                 let dx = max(label.bounds.minX - local.x, 0, local.x - label.bounds.maxX)
                 let dy = max(label.bounds.minY - local.y, 0, local.y - label.bounds.maxY)
-                let distance = hypot(dx, dy)
-                if nearest == nil || distance < nearest!.distance {
-                    nearest = (member, distance)
-                }
-                if distance == 0 {
-                    break
-                }
-            }
-            guard let member = nearest?.member, let label = memberLabel(at: member),
-                  let offset = label.nearestTextIndexAtPoint(label.convert(point, from: nil))
-            else { return nil }
+                return (member, label, local, hypot(dx, dy))
+            }.min { $0.3 < $1.3 }
+            guard let (member, label, local, _) = nearest, let offset = label.nearestTextIndexAtPoint(local) else { return nil }
             return Position(member: member, offset: offset)
         }
 
-        /// Extends a drag that began at `anchorPoint` in `label` to `point`, in window
-        /// coordinates.
         func extendDrag(from anchorPoint: CGPoint, in label: TextLabelView, toWindowPoint point: CGPoint) {
-            guard let member = index(of: label),
-                  let anchorOffset = label.nearestTextIndexAtPoint(anchorPoint),
+            guard let member = index(of: label), let anchorOffset = label.nearestTextIndexAtPoint(anchorPoint),
                   let focus = position(atWindowPoint: point)
             else { return }
-            setSelection(
-                normalizedSelection(from: Position(member: member, offset: anchorOffset), to: focus),
-                presentsMenu: true,
-            )
+            setSelection(normalizedSelection(from: Position(member: member, offset: anchorOffset), to: focus), presentsMenu: true)
         }
 
-        /// Moves one end of the selection to `point`, in window coordinates, keeping at
-        /// least one character selected.
         func moveEnd(isStart: Bool, toWindowPoint point: CGPoint) {
             guard let current = selection, let target = position(atWindowPoint: point) else { return }
-            var start = current.start
-            var end = current.end
-            if isStart {
-                start = target < end ? target : position(before: end)
-            } else {
-                end = start < target ? target : position(after: start)
-            }
+            let start = isStart ? (target < current.end ? target : stepped(current.end, forward: false)) : current.start
+            let end = isStart ? current.end : (current.start < target ? target : stepped(current.start, forward: true))
             setSelection(normalizedSelection(from: start, to: end) ?? current, presentsMenu: false)
         }
 
-        private func position(before position: Position) -> Position {
-            if position.offset > 0 {
-                return Position(member: position.member, offset: position.offset - 1)
+        private func stepped(_ p: Position, forward: Bool) -> Position {
+            let step = forward ? 1 : -1
+            if (0 ... length(of: p.member)).contains(p.offset + step) {
+                return Position(member: p.member, offset: p.offset + step)
             }
-            guard position.member > 0 else { return position }
-            let member = position.member - 1
-            return Position(member: member, offset: max(length(of: member) - 1, 0))
+            let nextMember = p.member + step
+            guard members.indices.contains(nextMember) else { return p }
+            let len = length(of: nextMember)
+            return Position(member: nextMember, offset: forward ? min(1, len) : max(len - 1, 0))
         }
 
-        private func position(after position: Position) -> Position {
-            if position.offset < length(of: position.member) {
-                return Position(member: position.member, offset: position.offset + 1)
-            }
-            guard position.member + 1 < members.count else { return position }
-            let member = position.member + 1
-            return Position(member: member, offset: min(1, length(of: member)))
-        }
-
-        /// Shows the menu from the last member and clears the selection of every
-        /// label outside the group.
         func presentSelection() {
             guard let label = menuLabel else { return }
             label.broadcastSelection()
@@ -388,29 +263,22 @@ import Foundation
 
         func hideMenu() {
             #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS)
-                for box in members {
-                    box.label?.hideSelectionMenuController()
-                }
+                members.forEach { $0.label?.hideSelectionMenuController() }
             #endif
         }
 
-        /// Whether every selectable member's whole text is selected.
         var isEntireTextSelected: Bool {
             selection != nil && selection == entireSelection
         }
 
-        /// The selected rects of the members in `view`'s window, in `view`'s
-        /// coordinates. A member out of the window, such as a reused cell, has no
-        /// place on screen to add.
         func selectionRects(in view: PlatformView) -> [CGRect] {
-            selectedSegments.filter { $0.label.window != nil && $0.label.window === view.window }.flatMap { segment in
-                segment.label.textLayout.rects(for: segment.range).map { rect in
-                    segment.label.convert(
-                        segment.label.convertRectFromTextLayout(rect, insetForInteraction: true),
-                        to: view,
-                    )
+            selectedSegments
+                .filter { $0.label.window != nil && $0.label.window === view.window }
+                .flatMap { segment in
+                    segment.label.textLayout.rects(for: segment.range).map {
+                        segment.label.convert(segment.label.convertRectFromTextLayout($0, insetForInteraction: true), to: view)
+                    }
                 }
-            }
         }
     }
 
@@ -418,64 +286,33 @@ import Foundation
 
     @MainActor
     public protocol TextSelectionGroupDelegate: AnyObject {
-        /// Called once for every change of the group's selection.
+        /// Called whenever the group's selection changes.
         func textSelectionGroupDidChangeSelection(_ group: TextSelectionGroup)
 
-        /// Called while a drag extends the selection, with `location` in the
-        /// coordinates of `label`, the member the drag began in. Useful for
-        /// scrolling a containing scroll view.
-        func textSelectionGroup(
-            _ group: TextSelectionGroup,
-            didDragSelectionIn label: TextLabelView,
-            at location: CGPoint,
-        )
+        /// Called while a drag extends the selection, with `location` in `label`'s coordinates.
+        func textSelectionGroup(_ group: TextSelectionGroup, didDragSelectionIn label: TextLabelView, at location: CGPoint)
 
         #if canImport(UIKit) && !os(tvOS)
-            /// Returns the menu to show for the selection, or nil for the system's menu.
-            ///
-            /// `suggestedActions` are the system's commands for the selection, such as
-            /// Copy, Look Up, Translate and Share, without the editing ones; they act on
-            /// the text of the whole selection. Called on iOS 16 and Mac Catalyst 16 or
-            /// later; earlier systems show a fixed menu.
+            /// Returns the edit menu for the group's selection, or `nil` for the system menu.
             @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
-            func textSelectionGroup(
-                _ group: TextSelectionGroup,
-                editMenuForSuggestedActions suggestedActions: [UIMenuElement],
-            ) -> UIMenu?
+            func textSelectionGroup(_ group: TextSelectionGroup, editMenuForSuggestedActions suggestedActions: [UIMenuElement]) -> UIMenu?
         #elseif canImport(AppKit)
-            /// Returns the menu to show for a right click on the selection, or nil for
-            /// `menu`, the menu the label built for the whole selection.
-            func textSelectionGroup(
-                _ group: TextSelectionGroup,
-                menu: NSMenu,
-                event: NSEvent,
-            ) -> NSMenu?
+            /// Returns the context menu for the group's selection, or `nil` to use `menu`.
+            func textSelectionGroup(_ group: TextSelectionGroup, menu: NSMenu, event: NSEvent) -> NSMenu?
         #endif
     }
 
     public extension TextSelectionGroupDelegate {
         func textSelectionGroupDidChangeSelection(_: TextSelectionGroup) {}
-
-        func textSelectionGroup(
-            _: TextSelectionGroup,
-            didDragSelectionIn _: TextLabelView,
-            at _: CGPoint,
-        ) {}
+        func textSelectionGroup(_: TextSelectionGroup, didDragSelectionIn _: TextLabelView, at _: CGPoint) {}
 
         #if canImport(UIKit) && !os(tvOS)
             @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
-            func textSelectionGroup(
-                _: TextSelectionGroup,
-                editMenuForSuggestedActions _: [UIMenuElement],
-            ) -> UIMenu? {
+            func textSelectionGroup(_: TextSelectionGroup, editMenuForSuggestedActions _: [UIMenuElement]) -> UIMenu? {
                 nil
             }
         #elseif canImport(AppKit)
-            func textSelectionGroup(
-                _: TextSelectionGroup,
-                menu _: NSMenu,
-                event _: NSEvent,
-            ) -> NSMenu? {
+            func textSelectionGroup(_: TextSelectionGroup, menu _: NSMenu, event _: NSEvent) -> NSMenu? {
                 nil
             }
         #endif

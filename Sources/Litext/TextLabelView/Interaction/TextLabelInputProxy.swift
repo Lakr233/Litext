@@ -1,36 +1,20 @@
-//
-//  Created by Litext Team.
-//  Copyright (c) 2025 Litext Team. All rights reserved.
-//
-
 #if canImport(UIKit) && !os(tvOS) && !os(watchOS)
 
     import UIKit
 
-    /// A read-only text input that lends a label the system's text menu.
-    ///
-    /// UIKit offers Look Up, Translate, Share and Speak only to a first responder
-    /// that adopts `UITextInput` and carries a `UITextInteraction`. The label keeps
-    /// its own gestures; UITextSelectionDisplayInteraction draws selection UI on
-    /// iOS 17 and later. This view sits under its content,
-    /// takes first responder while the label has a selection, and answers the
-    /// system's questions about the text from the label's layout.
-    ///
-    /// `interactionShouldBegin` returns false, so the text interaction never
-    /// selects, draws or shows a loupe. On iOS the view ignores touches, which keep
-    /// reaching the label directly. On Mac Catalyst it takes them, because a right
-    /// click opens the system text menu only on the view that owns the interaction;
-    /// the touches it does not use still travel up the responder chain to the label.
+    /// Read-only `UITextInput` proxy backing the system text menu and projecting a
+    /// `TextSelectionGroup` as one document in their common ancestor's coordinate space.
     @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
     @MainActor
-    final class TextLabelInputProxy: UIView, UITextInteractionDelegate {
+    final class TextLabelInputProxy: UIView, UITextInteractionDelegate, UITextInput {
         weak var label: TextLabelView?
         weak var inputDelegate: UITextInputDelegate?
         private let textInteraction = UITextInteraction(for: .nonEditable)
-        private lazy var stringTokenizer = UITextInputStringTokenizer(textInput: self)
+        lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer(textInput: self)
         var markedTextStyle: [NSAttributedString.Key: Any]?
+        let markedTextRange: UITextRange? = nil
+        let beginningOfDocument: UITextPosition = TextLabelTextPosition(0)
 
-        // The label is read-only; nothing it shows is typed, corrected or replaced.
         var autocorrectionType: UITextAutocorrectionType = .no
         var spellCheckingType: UITextSpellCheckingType = .no
         var smartQuotesType: UITextSmartQuotesType = .no
@@ -38,8 +22,6 @@
         var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
 
         #if !targetEnvironment(macCatalyst)
-            /// Presents the menu on iOS. It must sit on the first responder, or the
-            /// system leaves its commands out of the menu.
             private(set) lazy var editMenuInteraction: UIEditMenuInteraction = {
                 let interaction = UIEditMenuInteraction(delegate: label)
                 addInteraction(interaction)
@@ -73,8 +55,6 @@
             false
         }
 
-        // MARK: - Responder
-
         override var canBecomeFirstResponder: Bool {
             label?.isSelectable == true
         }
@@ -86,10 +66,7 @@
         override func selectAll(_: Any?) {
             guard let label else { return }
             label.selectAll()
-            // The menu closes after running a command; bring it back for the new range.
-            DispatchQueue.main.async { [weak label] in
-                label?.showSelectionMenuController()
-            }
+            DispatchQueue.main.async { [weak label] in label?.showSelectionMenuController() }
         }
 
         override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
@@ -98,32 +75,282 @@
                 return action == #selector(selectAll(_:)) && label.selectAllRange() != nil
             }
             switch action {
-            case #selector(copy(_:)):
-                return true
-            case #selector(selectAll(_:)):
-                return !label.isEntireTextSelected
-            case #selector(cut(_:)), #selector(paste(_:)), #selector(delete(_:)):
-                return false
-            default:
-                // Look Up, Translate, Share and Speak are the system's to decide.
-                return super.canPerformAction(action, withSender: sender)
+            case #selector(copy(_:)): return true
+            case #selector(selectAll(_:)): return !label.isEntireTextSelected
+            case #selector(cut(_:)), #selector(paste(_:)), #selector(delete(_:)): return false
+            default: return super.canPerformAction(action, withSender: sender)
             }
         }
 
-        /// Wraps a selection change so the system reads the new range.
         func performSelectionChange(_ change: () -> Void) {
             inputDelegate?.selectionWillChange(self)
             change()
             inputDelegate?.selectionDidChange(self)
         }
-    }
 
-    // MARK: - Positions
+        // MARK: - Document Projection
+
+        var documentLabels: [TextLabelView] {
+            guard let label else { return [] }
+            #if !targetEnvironment(macCatalyst) && !os(visionOS)
+                if #available(iOS 17.0, *), let group = label.selectionGroup {
+                    return group.labels.filter(\.isSelectable)
+                }
+            #endif
+            return [label]
+        }
+
+        var documentEntries: [(label: TextLabelView, offset: Int, length: Int)] {
+            let labels = documentLabels
+            let group = label?.selectionGroup
+            var offset = 0
+            return labels.indices.map { i in
+                if i > 0, let group {
+                    offset += (group.separator(labels[i - 1], labels[i]) as NSString).length
+                }
+                let length = labels[i].attributedText.length
+                defer { offset += length }
+                return (labels[i], offset, length)
+            }
+        }
+
+        var documentLength: Int {
+            documentEntries.last.map { $0.offset + $0.length } ?? 0
+        }
+
+        var documentString: NSString {
+            let labels = documentLabels
+            guard labels.count > 1, let group = label?.selectionGroup else {
+                return (labels.first?.attributedText.string ?? "") as NSString
+            }
+            return labels.indices.reduce(into: "") { acc, i in
+                if i > 0 {
+                    acc += group.separator(labels[i - 1], labels[i])
+                }
+                acc += labels[i].attributedText.string
+            } as NSString
+        }
+
+        func documentOffset(in label: TextLabelView) -> Int {
+            documentEntries.first { $0.label === label }?.offset ?? 0
+        }
+
+        var documentSelectionRange: NSRange? {
+            let entries = documentEntries
+            guard entries.count > 1, let group = label?.selectionGroup, let selection = group.selection,
+                  let first = entries.first(where: { $0.label === group.memberLabel(at: selection.start.member) }),
+                  let last = entries.first(where: { $0.label === group.memberLabel(at: selection.end.member) })
+            else { return label?.selectionRange }
+            let start = first.offset + selection.start.offset
+            return NSRange(location: start, length: last.offset + selection.end.offset - start)
+        }
+
+        func documentPosition(at index: Int, preferPrevious: Bool = false) -> (label: TextLabelView, index: Int)? {
+            let entries = documentEntries
+            for (order, entry) in entries.enumerated() {
+                let end = entry.offset + entry.length
+                if index < end || (index == end && preferPrevious) || order == entries.count - 1 {
+                    return (entry.label, min(max(0, index - entry.offset), entry.length))
+                }
+                if preferPrevious, index < entries[order + 1].offset {
+                    return (entry.label, entry.length)
+                }
+            }
+            return nil
+        }
+
+        var textInputView: UIView {
+            #if !targetEnvironment(macCatalyst) && !os(visionOS)
+                guard #available(iOS 17.0, *), let label else { return self }
+                guard let window = label.window else { return label }
+                var candidate: UIView = label
+                for member in documentLabels where member.window === window {
+                    while !member.isDescendant(of: candidate), let parent = candidate.superview {
+                        candidate = parent
+                    }
+                }
+                return candidate
+            #else
+                return self
+            #endif
+        }
+
+        func documentPosition(at point: CGPoint) -> Int? {
+            guard let label else { return nil }
+            if documentLabels.count > 1, let group = label.selectionGroup,
+               let pos = group.position(atWindowPoint: textInputView.convert(point, to: nil)),
+               let member = group.memberLabel(at: pos.member)
+            {
+                return documentOffset(in: member) + pos.offset
+            }
+            return label.nearestTextIndexAtPoint(textInputView.convert(point, to: label))
+        }
+
+        func documentRects(for range: NSRange) -> [CGRect] {
+            let view = textInputView
+            let window = view.window
+            return documentEntries.flatMap { entry -> [CGRect] in
+                let lower = max(range.location, entry.offset)
+                let upper = min(NSMaxRange(range), entry.offset + entry.length)
+                guard lower < upper, entry.label.window === window else { return [] }
+                return entry.label.textLayout.rects(for: NSRange(location: lower - entry.offset, length: upper - lower)).map {
+                    entry.label.convert(entry.label.viewRect(fromLayoutRect: $0), to: view)
+                }
+            }
+        }
+
+        // MARK: - UITextInput
+
+        private func index(of position: UITextPosition) -> Int? {
+            (position as? TextLabelTextPosition)?.index
+        }
+
+        private func clamped(_ index: Int) -> Int {
+            min(max(index, 0), documentLength)
+        }
+
+        func text(in range: UITextRange) -> String? {
+            guard let label, let range = (range as? TextLabelTextRange)?.range else { return nil }
+            if range == documentSelectionRange {
+                return label.commandSelectedText()?.string
+            }
+            let text = documentString
+            return NSRange.sanitized(range, within: text.length).map(text.substring(with:))
+        }
+
+        func replace(_: UITextRange, withText _: String) {}
+
+        func editMenu(for _: UITextRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            label?.selectionMenu(suggestedActions: suggestedActions)
+        }
+
+        var selectedTextRange: UITextRange? {
+            get { documentSelectionRange.map(TextLabelTextRange.init) }
+            set {
+                // Accept a non-empty range the system picks (e.g. Look Up); ignore carets.
+                guard let label, let range = (newValue as? TextLabelTextRange)?.range, range.length > 0 else { return }
+                if documentLabels.count > 1, let group = label.selectionGroup,
+                   let start = documentPosition(at: range.location),
+                   let end = documentPosition(at: NSMaxRange(range), preferPrevious: true),
+                   let startMember = group.index(of: start.label), let endMember = group.index(of: end.label)
+                {
+                    group.setSelection(
+                        group.normalizedSelection(from: .init(member: startMember, offset: start.index), to: .init(member: endMember, offset: end.index)),
+                        presentsMenu: false,
+                    )
+                } else {
+                    label.setSelectionRange(range, presentsMenu: false)
+                }
+            }
+        }
+
+        func setMarkedText(_: String?, selectedRange _: NSRange) {}
+        func unmarkText() {}
+
+        var endOfDocument: UITextPosition {
+            TextLabelTextPosition(documentLength)
+        }
+
+        func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+            guard let from = index(of: fromPosition), let to = index(of: toPosition) else { return nil }
+            let start = clamped(min(from, to))
+            return TextLabelTextRange(NSRange(location: start, length: clamped(max(from, to)) - start))
+        }
+
+        func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+            guard let idx = index(of: position), (0 ... documentLength).contains(idx + offset) else { return nil }
+            return TextLabelTextPosition(idx + offset)
+        }
+
+        func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
+            guard let idx = index(of: position) else { return nil }
+            switch direction {
+            case .left: return self.position(from: position, offset: -offset)
+            case .right: return self.position(from: position, offset: offset)
+            case .up, .down:
+                let caret = caretRect(for: position)
+                guard !caret.isNull else { return nil }
+                let step = caret.height * CGFloat(offset)
+                let y = direction == .up ? caret.midY - step : caret.midY + step
+                return documentPosition(at: CGPoint(x: caret.midX, y: y)).map(TextLabelTextPosition.init) ?? TextLabelTextPosition(idx)
+            @unknown default: return nil
+            }
+        }
+
+        func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+            let (lhs, rhs) = (index(of: position) ?? 0, index(of: other) ?? 0)
+            return lhs < rhs ? .orderedAscending : lhs > rhs ? .orderedDescending : .orderedSame
+        }
+
+        func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+            (index(of: toPosition) ?? 0) - (index(of: from) ?? 0)
+        }
+
+        func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+            direction == .left || direction == .up ? range.start : range.end
+        }
+
+        func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+            guard let idx = index(of: position) else { return nil }
+            let pos = clamped(idx)
+            return direction == .left || direction == .up
+                ? TextLabelTextRange(NSRange(location: 0, length: pos))
+                : TextLabelTextRange(NSRange(location: pos, length: documentLength - pos))
+        }
+
+        func baseWritingDirection(for _: UITextPosition, in _: UITextStorageDirection) -> NSWritingDirection {
+            .natural
+        }
+
+        func setBaseWritingDirection(_: NSWritingDirection, for _: UITextRange) {}
+
+        func firstRect(for range: UITextRange) -> CGRect {
+            guard let range = (range as? TextLabelTextRange)?.range else { return .null }
+            return documentRects(for: range).first ?? caretRect(for: TextLabelTextPosition(range.location))
+        }
+
+        func caretRect(for position: UITextPosition) -> CGRect {
+            guard let idx = index(of: position) else { return .null }
+            let isEnd = documentSelectionRange.map { $0.length > 0 && NSMaxRange($0) == idx } ?? false
+            guard let pos = documentPosition(at: clamped(idx), preferPrevious: isEnd) else { return .null }
+            let lineChar = isEnd || pos.index == pos.label.attributedText.length ? max(pos.index - 1, 0) : pos.index
+            guard let rect = pos.label.textLayout.caretRect(at: pos.index, onLineOf: lineChar) else { return .null }
+            var converted = pos.label.viewRect(fromLayoutRect: rect)
+            converted.size.width = max(1, converted.width)
+            return pos.label.convert(converted, to: textInputView)
+        }
+
+        func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+            guard let range = (range as? TextLabelTextRange)?.range else { return [] }
+            let rects = documentRects(for: range)
+            return rects.enumerated().map { TextLabelSelectionRect(rect: $1, containsStart: $0 == 0, containsEnd: $0 == rects.count - 1) }
+        }
+
+        func closestPosition(to point: CGPoint) -> UITextPosition? {
+            documentPosition(at: point).map(TextLabelTextPosition.init)
+        }
+
+        func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
+            guard let idx = documentPosition(at: point), let range = (range as? TextLabelTextRange)?.range else { return nil }
+            return TextLabelTextPosition(min(max(idx, range.location), NSMaxRange(range)))
+        }
+
+        func characterRange(at point: CGPoint) -> UITextRange? {
+            guard let idx = documentPosition(at: point), idx < documentLength else { return nil }
+            return TextLabelTextRange(documentString.rangeOfComposedCharacterSequence(at: idx))
+        }
+
+        var hasText: Bool {
+            documentLength > 0
+        }
+
+        func insertText(_: String) {}
+        func deleteBackward() {}
+    }
 
     @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
     final class TextLabelTextPosition: UITextPosition {
         let index: Int
-
         init(_ index: Int) {
             self.index = index
         }
@@ -132,7 +359,6 @@
     @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
     final class TextLabelTextRange: UITextRange {
         let range: NSRange
-
         init(_ range: NSRange) {
             self.range = range
         }
@@ -183,218 +409,79 @@
         }
     }
 
-    // MARK: - UITextInput
+    // MARK: - System Text Menu
 
-    @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
-    extension TextLabelInputProxy: UITextInput {
-        private var string: NSString {
-            documentString
-        }
-
-        private func index(of position: UITextPosition) -> Int? {
-            (position as? TextLabelTextPosition)?.index
-        }
-
-        private func clamped(_ index: Int) -> Int {
-            min(max(index, 0), documentLength)
-        }
-
-        func text(in range: UITextRange) -> String? {
-            guard let label, let range = (range as? TextLabelTextRange)?.range else { return nil }
-            // Look Up, Translate and Share read the selection; give them the text Copy
-            // would give, with attachments in their text form, and in a group the text of
-            // the whole selection.
-            if range == documentSelectionRange {
-                return label.commandSelectedText()?.string
+    extension TextLabelView {
+        @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
+        var inputProxy: TextLabelInputProxy? {
+            if inputProxyStorage == nil, isSelectable {
+                let proxy = TextLabelInputProxy(label: self)
+                proxy.frame = bounds
+                // Under attachment views and selection handles.
+                insertSubview(proxy, at: 0)
+                inputProxyStorage = proxy
             }
-            guard let safeRange = NSRange.sanitized(range, within: string.length) else { return nil }
-            return string.substring(with: safeRange)
+            return existingInputProxy
         }
 
-        func replace(_: UITextRange, withText _: String) {}
-
-        /// The menu the system builds for the selection, minus the editing commands a
-        /// read-only label cannot run. Mac Catalyst asks for it on a right click.
-        func editMenu(for _: UITextRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
-            label?.selectionMenu(suggestedActions: suggestedActions)
+        @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
+        var existingInputProxy: TextLabelInputProxy? {
+            inputProxyStorage as? TextLabelInputProxy
         }
 
-        var selectedTextRange: UITextRange? {
-            get {
-                guard let range = documentSelectionRange else { return nil }
-                return TextLabelTextRange(range)
+        func removeInputProxyIfNotSelectable() {
+            guard !isSelectable, let proxy = inputProxyStorage else { return }
+            hideSelectionMenuController()
+            proxy.resignFirstResponder()
+            proxy.removeFromSuperview()
+            inputProxyStorage = nil
+        }
+
+        @discardableResult
+        func becomeSelectionFirstResponder() -> Bool {
+            let target: UIResponder = if #available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *), let proxy = inputProxy {
+                proxy
+            } else {
+                self
             }
-            set {
-                // The label's own gestures own the selection. Accept a real range the
-                // system picks, such as for Look Up, and ignore the caret it may park.
-                guard let range = (newValue as? TextLabelTextRange)?.range, range.length > 0 else { return }
-                selectDocumentRange(range)
+            return target.isFirstResponder || target.becomeFirstResponder()
+        }
+
+        func performSelectionChange(_ change: () -> Void) {
+            // Without a proxy the system is not reading the selection.
+            if #available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *), let proxy = existingInputProxy {
+                proxy.performSelectionChange(change)
+            } else {
+                change()
             }
         }
 
-        var markedTextRange: UITextRange? {
-            nil
+        @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
+        func selectionMenu(suggestedActions: [UIMenuElement]) -> UIMenu? {
+            let actions = Self.removingEditingCommands(from: suggestedActions)
+            let custom = if let selectionGroup {
+                selectionGroup.delegate?.textSelectionGroup(selectionGroup, editMenuForSuggestedActions: actions)
+            } else {
+                selectionRange.flatMap { delegate?.textLabelView(self, editMenuForSelection: $0, suggestedActions: actions) }
+            }
+            return custom ?? UIMenu(children: actions)
         }
 
-        func setMarkedText(_: String?, selectedRange _: NSRange) {}
-
-        func unmarkText() {}
-
-        var beginningOfDocument: UITextPosition {
-            TextLabelTextPosition(0)
-        }
-
-        var endOfDocument: UITextPosition {
-            TextLabelTextPosition(documentLength)
-        }
-
-        func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
-            guard let from = index(of: fromPosition), let to = index(of: toPosition) else { return nil }
-            let start = clamped(min(from, to))
-            let end = clamped(max(from, to))
-            return TextLabelTextRange(NSRange(location: start, length: end - start))
-        }
-
-        func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
-            guard let index = index(of: position) else { return nil }
-            let target = index + offset
-            guard target >= 0, target <= documentLength else { return nil }
-            return TextLabelTextPosition(target)
-        }
-
-        func position(
-            from position: UITextPosition,
-            in direction: UITextLayoutDirection,
-            offset: Int,
-        ) -> UITextPosition? {
-            guard let index = index(of: position) else { return nil }
-            switch direction {
-            case .left:
-                return self.position(from: position, offset: -offset)
-            case .right:
-                return self.position(from: position, offset: offset)
-            case .up, .down:
-                let caret = caretRect(for: position)
-                guard !caret.isNull else { return nil }
-                let step = caret.height * CGFloat(offset)
-                let y = direction == .up ? caret.midY - step : caret.midY + step
-                return documentPosition(at: CGPoint(x: caret.midX, y: y))
-                    .map { TextLabelTextPosition($0) } ?? TextLabelTextPosition(index)
-            @unknown default:
-                return nil
+        @available(iOS 16.0, macCatalyst 16.0, visionOS 1.0, *)
+        private static func removingEditingCommands(from elements: [UIMenuElement]) -> [UIMenuElement] {
+            let excluded: Set<Selector> = [
+                #selector(UIResponderStandardEditActions.cut(_:)), #selector(UIResponderStandardEditActions.paste(_:)),
+                #selector(UIResponderStandardEditActions.delete(_:)), #selector(UIResponderStandardEditActions.pasteAndMatchStyle(_:)),
+            ]
+            return elements.compactMap {
+                if let command = $0 as? UICommand {
+                    return excluded.contains(command.action) ? nil : command
+                }
+                guard let menu = $0 as? UIMenu else { return $0 }
+                let children = removingEditingCommands(from: menu.children)
+                return children.isEmpty ? nil : menu.replacingChildren(children)
             }
         }
-
-        func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
-            let lhs = index(of: position) ?? 0
-            let rhs = index(of: other) ?? 0
-            if lhs < rhs {
-                return .orderedAscending
-            }
-            if lhs > rhs {
-                return .orderedDescending
-            }
-            return .orderedSame
-        }
-
-        func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
-            (index(of: toPosition) ?? 0) - (index(of: from) ?? 0)
-        }
-
-        var tokenizer: UITextInputTokenizer {
-            stringTokenizer
-        }
-
-        func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
-            switch direction {
-            case .left, .up:
-                range.start
-            default:
-                range.end
-            }
-        }
-
-        func characterRange(
-            byExtending position: UITextPosition,
-            in direction: UITextLayoutDirection,
-        ) -> UITextRange? {
-            guard let index = index(of: position) else { return nil }
-            switch direction {
-            case .left, .up:
-                return TextLabelTextRange(NSRange(location: 0, length: clamped(index)))
-            default:
-                let start = clamped(index)
-                return TextLabelTextRange(NSRange(location: start, length: documentLength - start))
-            }
-        }
-
-        func baseWritingDirection(
-            for _: UITextPosition,
-            in _: UITextStorageDirection,
-        ) -> NSWritingDirection {
-            .natural
-        }
-
-        func setBaseWritingDirection(_: NSWritingDirection, for _: UITextRange) {}
-
-        func firstRect(for range: UITextRange) -> CGRect {
-            guard let range = (range as? TextLabelTextRange)?.range else { return .null }
-            if let rect = documentRects(for: range).first {
-                return rect
-            }
-            return caretRect(for: TextLabelTextPosition(range.location))
-        }
-
-        func caretRect(for position: UITextPosition) -> CGRect {
-            guard let index = index(of: position) else { return .null }
-            let isEnd = documentSelectionRange.map { $0.length > 0 && NSMaxRange($0) == index } ?? false
-            guard let position = documentPosition(at: clamped(index), preferPrevious: isEnd) else { return .null }
-            let length = position.label.attributedText.length
-            let lineCharacter = isEnd || position.index == length ? max(position.index - 1, 0) : position.index
-            guard let rect = position.label.textLayout.caretRect(at: position.index, onLineOf: lineCharacter) else { return .null }
-            var converted = position.label.viewRect(fromLayoutRect: rect)
-            converted.size.width = max(1, converted.width)
-            return position.label.convert(converted, to: textInputView)
-        }
-
-        func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
-            guard let range = (range as? TextLabelTextRange)?.range else { return [] }
-            let rects = documentRects(for: range)
-            return rects.enumerated().map { offset, rect in
-                TextLabelSelectionRect(
-                    rect: rect,
-                    containsStart: offset == 0,
-                    containsEnd: offset == rects.count - 1,
-                )
-            }
-        }
-
-        func closestPosition(to point: CGPoint) -> UITextPosition? {
-            guard let index = documentPosition(at: point) else { return nil }
-            return TextLabelTextPosition(index)
-        }
-
-        func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
-            guard let index = (closestPosition(to: point) as? TextLabelTextPosition)?.index,
-                  let range = (range as? TextLabelTextRange)?.range
-            else { return nil }
-            return TextLabelTextPosition(min(max(index, range.location), NSMaxRange(range)))
-        }
-
-        func characterRange(at point: CGPoint) -> UITextRange? {
-            guard let index = documentPosition(at: point), index < documentLength else { return nil }
-            return TextLabelTextRange(string.rangeOfComposedCharacterSequence(at: index))
-        }
-
-        // MARK: UIKeyInput
-
-        var hasText: Bool {
-            documentLength > 0
-        }
-
-        func insertText(_: String) {}
-
-        func deleteBackward() {}
     }
 
 #endif

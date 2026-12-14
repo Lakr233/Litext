@@ -1,27 +1,26 @@
-//
-//  TextLabel.swift
-//  Litext
-//
-//  Created by Litext Team.
-//
-
 import SwiftUI
 
-// MARK: - TextLabel
-
 #if !os(watchOS)
-    /// The representable conformance lives in an extension, so the main-actor
-    /// isolation (and Sendable) it used to infer on the struct is spelled out here.
+    /// Rich text label for SwiftUI backed by `TextLabelView`.
     @preconcurrency @MainActor
     public struct TextLabel {
         private let content: Content
-        private var isSelectable: Bool = false
+        private var isSelectable = false
         private var selectionBackgroundColor: PlatformColor?
         private var onTapLink: ((URL) -> Void)?
         private var onTapAttachment: ((TextLabel.Attachment) -> Void)?
         private var onSelectionChange: ((String?) -> Void)?
 
-        @MainActor
+        public func makeCoordinator() -> Coordinator {
+            Coordinator(onTapLink: onTapLink, onSelectionChange: onSelectionChange)
+        }
+
+        private func updating(_ mutate: (inout Self) -> Void) -> Self {
+            var copy = self
+            mutate(&copy)
+            return copy
+        }
+
         private func makeLabel(coordinator: Coordinator) -> TextLabelView {
             let label = TextLabelView()
             label.delegate = coordinator
@@ -32,20 +31,14 @@ import SwiftUI
             return label
         }
 
-        @MainActor
-        private func apply(
-            to label: TextLabelView,
-            environment: EnvironmentValues,
-            coordinator: Coordinator,
-        ) {
+        private func apply(to label: TextLabelView, environment: EnvironmentValues, coordinator: Coordinator) {
             coordinator.onTapLink = onTapLink
             coordinator.onTapAttachment = onTapAttachment
             coordinator.onSelectionChange = onSelectionChange
-            // These assignments can clear a live selection. Hold selection callbacks
-            // until the update finishes so they never write state mid-update.
+            // Hold selection callbacks until the update finishes so they never mutate SwiftUI state mid-update.
             coordinator.isApplyingUpdate = true
             defer { coordinator.isApplyingUpdate = false }
-            let resolved = content.resolve(in: environment)
+            let resolved = content.resolve(bundle: environment.litextBundle)
             if !label.attributedText.isEqual(to: resolved) {
                 label.attributedText = resolved
             }
@@ -53,17 +46,10 @@ import SwiftUI
             label.selectionBackgroundColor = selectionBackgroundColor
         }
 
-        /// Measures the label at SwiftUI's proposed width. Returns nil when the
-        /// proposal has no usable width so SwiftUI falls back to the intrinsic size.
         @available(iOS 16.0, macCatalyst 16.0, tvOS 16.0, visionOS 1.0, macOS 13.0, *)
-        @MainActor
         private func fittingSize(for proposal: ProposedViewSize, label: TextLabelView) -> CGSize? {
             guard let width = proposal.width, width.isValidLayoutDimension, width > 0 else { return nil }
-            let suggested = label.textLayout.sizeThatFits(
-                CGSize(width: width, height: .greatestFiniteMagnitude),
-            )
-            // Horizontal hugging is low, so the label takes the proposed width; the
-            // height is rounded the same way `intrinsicContentSize` rounds it.
+            let suggested = label.textLayout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
             return CGSize(width: width, height: label.pixelCeil(suggested.height))
         }
     }
@@ -79,19 +65,10 @@ import SwiftUI
             }
 
             @available(iOS 16.0, macCatalyst 16.0, tvOS 16.0, visionOS 1.0, *)
-            public func sizeThatFits(
-                _ proposal: ProposedViewSize,
-                uiView: TextLabelView,
-                context _: Context,
-            ) -> CGSize? {
+            public func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextLabelView, context _: Context) -> CGSize? {
                 fittingSize(for: proposal, label: uiView)
             }
-
-            public func makeCoordinator() -> Coordinator {
-                Coordinator(onTapLink: onTapLink, onSelectionChange: onSelectionChange)
-            }
         }
-
     #elseif canImport(AppKit)
         extension TextLabel: NSViewRepresentable {
             public func makeNSView(context: Context) -> TextLabelView {
@@ -103,101 +80,53 @@ import SwiftUI
             }
 
             @available(macOS 13.0, *)
-            public func sizeThatFits(
-                _ proposal: ProposedViewSize,
-                nsView: TextLabelView,
-                context _: Context,
-            ) -> CGSize? {
+            public func sizeThatFits(_ proposal: ProposedViewSize, nsView: TextLabelView, context _: Context) -> CGSize? {
                 fittingSize(for: proposal, label: nsView)
-            }
-
-            public func makeCoordinator() -> Coordinator {
-                Coordinator(onTapLink: onTapLink, onSelectionChange: onSelectionChange)
             }
         }
     #endif
 
-    // MARK: - Modifiers
-
     public extension TextLabel {
         /// Enables or disables text selection.
-        /// - Parameter enabled: Whether text selection is enabled.
-        /// - Returns: A modified label.
         func selectable(_ enabled: Bool = true) -> TextLabel {
-            var copy = self
-            copy.isSelectable = enabled
-            return copy
+            updating { $0.isSelectable = enabled }
         }
 
         /// Sets a handler for link taps.
-        /// - Parameter action: The action to perform when a link is tapped.
-        /// - Returns: A modified label.
         func onTapLink(_ action: @escaping (URL) -> Void) -> TextLabel {
-            var copy = self
-            copy.onTapLink = action
-            return copy
+            updating { $0.onTapLink = action }
         }
 
-        /// Sets a handler for taps on attachments.
-        ///
-        /// Without one, a tap on an attachment that also carries a link follows the
-        /// link like any other.
-        /// - Parameter action: The action to perform with the tapped attachment.
-        /// - Returns: A modified label.
+        /// Sets a handler for taps on attachments; without one, linked attachments still open their link.
         func onTapAttachment(_ action: @escaping (TextLabel.Attachment) -> Void) -> TextLabel {
-            var copy = self
-            copy.onTapAttachment = action
-            return copy
+            updating { $0.onTapAttachment = action }
         }
 
         /// Sets a handler for selection changes.
-        /// - Parameter action: The action to perform when selected plain text changes.
-        /// - Returns: A modified label.
         func onSelectionChange(_ action: @escaping (String?) -> Void) -> TextLabel {
-            var copy = self
-            copy.onSelectionChange = action
-            return copy
+            updating { $0.onSelectionChange = action }
         }
 
-        /// Sets the selection background color.
-        /// - Parameter color: The color to use for the selection background. Pass nil to use the default.
-        /// - Returns: A modified label.
+        /// Sets the selection background color, or `nil` for the default.
         func selectionBackgroundColor(_ color: PlatformColor?) -> TextLabel {
-            var copy = self
-            copy.selectionBackgroundColor = color
-            return copy
+            updating { $0.selectionBackgroundColor = color }
         }
-    }
 
-    // MARK: - Coordinator
-
-    public extension TextLabel {
-        /// Relays the label's delegate callbacks to the modifiers' handlers.
-        /// SwiftUI creates it; it is public only because `makeCoordinator()` is.
+        /// Relays `TextLabelViewDelegate` callbacks to the modifiers' handlers.
         final class Coordinator: NSObject, TextLabelViewDelegate {
             var onTapLink: ((URL) -> Void)?
             var onTapAttachment: ((TextLabel.Attachment) -> Void)?
             var onSelectionChange: ((String?) -> Void)?
-
-            /// Set while `TextLabel` pushes SwiftUI state into the view.
             var isApplyingUpdate = false
-            private var pendingSelectedText: String?
-            private var hasPendingSelectionChange = false
+            private var pendingSelection: String??
 
             init(onTapLink: ((URL) -> Void)?, onSelectionChange: ((String?) -> Void)?) {
                 self.onTapLink = onTapLink
                 self.onSelectionChange = onSelectionChange
             }
 
-            public func textLabelView(
-                _: TextLabelView,
-                didTapHighlightRegion region: TextLabel.HighlightRegion,
-                at _: CGPoint,
-            ) {
-                if region.kind == .attachment,
-                   let onTapAttachment,
-                   let attachment = region.attributes[.litextAttachment] as? TextLabel.Attachment
-                {
+            public func textLabelView(_: TextLabelView, didTapHighlightRegion region: TextLabel.HighlightRegion, at _: CGPoint) {
+                if region.kind == .attachment, let onTapAttachment, let attachment = region.attributes[.litextAttachment] as? TextLabel.Attachment {
                     onTapAttachment(attachment)
                     return
                 }
@@ -205,58 +134,38 @@ import SwiftUI
                 if let onTapLink {
                     onTapLink(url)
                 } else {
-                    Self.openURL(url)
+                    #if os(macOS)
+                        NSWorkspace.shared.open(url)
+                    #elseif os(tvOS)
+                        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                    #else
+                        UIApplication.shared.open(url)
+                    #endif
                 }
             }
 
             public func textLabelView(_ label: TextLabelView, didChangeSelection _: NSRange?) {
                 let selectedText = label.selectedPlainText()
                 guard isApplyingUpdate else {
-                    // This value is newer than any deferred one, which must not land after it.
-                    hasPendingSelectionChange = false
-                    pendingSelectedText = nil
+                    pendingSelection = nil
                     onSelectionChange?(selectedText)
                     return
                 }
-                // Changes made during a SwiftUI update are reported one main-actor hop
-                // later, coalesced to the latest value.
-                pendingSelectedText = selectedText
-                guard !hasPendingSelectionChange else { return }
-                hasPendingSelectionChange = true
+                let needsSchedule = pendingSelection == nil
+                pendingSelection = .some(selectedText)
+                guard needsSchedule else { return }
                 Task { @MainActor [weak self] in
-                    self?.flushPendingSelectionChange()
+                    guard let self, let pending = pendingSelection else { return }
+                    pendingSelection = nil
+                    onSelectionChange?(pending)
                 }
-            }
-
-            public func textLabelView(_: TextLabelView, didDragSelectionAt _: CGPoint) {}
-
-            private func flushPendingSelectionChange() {
-                guard hasPendingSelectionChange else { return }
-                let selectedText = pendingSelectedText
-                hasPendingSelectionChange = false
-                pendingSelectedText = nil
-                onSelectionChange?(selectedText)
-            }
-
-            private static func openURL(_ url: URL) {
-                #if os(macOS)
-                    NSWorkspace.shared.open(url)
-                #elseif os(tvOS)
-                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
-                #else
-                    UIApplication.shared.open(url)
-                #endif
             }
         }
     }
 #endif
 
-// MARK: - TextLabel (watchOS)
-
 #if os(watchOS)
-    /// A read-only rich text label for watchOS.
-    /// Renders attributed text (including highlight regions and attachment views) using an
-    /// off-screen CGContext so the CoreText pipeline is identical to other platforms.
+    /// A read-only rich text label for watchOS rendered via CoreText into an off-screen bitmap.
     public struct TextLabel: View {
         private let content: Content
 
@@ -271,22 +180,18 @@ import SwiftUI
 
         @Environment(\.litextBundle) private var litextBundle
         @Environment(\.displayScale) private var displayScale
-        @State private var layout: TextLabel.Layout = .init(attributedString: .init())
-        @State private var layoutSize: CGSize = .init(width: 1, height: 1)
+        @State private var layout = TextLabel.Layout(attributedString: .init())
+        @State private var layoutSize = CGSize(width: 1, height: 1)
         @State private var renderedImage: CGImage?
         @State private var renderedScale: CGFloat = 1
 
-        /// Everything the rendered bitmap depends on. The resolved string already
-        /// reflects `litextBundle`, so a bundle change shows up as a text change.
         private struct LayoutKey: Equatable {
             let width: CGFloat
             let text: NSAttributedString
             let scale: CGFloat
 
             static func == (lhs: LayoutKey, rhs: LayoutKey) -> Bool {
-                lhs.width == rhs.width
-                    && lhs.scale == rhs.scale
-                    && lhs.text.isEqual(to: rhs.text)
+                lhs.width == rhs.width && lhs.scale == rhs.scale && lhs.text.isEqual(to: rhs.text)
             }
         }
 
@@ -297,33 +202,19 @@ import SwiftUI
         }
 
         private func makeAttachmentItems() -> [AttachmentItem] {
-            layout.highlightRegions.compactMap { region -> AttachmentItem? in
-                guard
-                    region.kind == .attachment,
-                    let attachment = region.attributes[.litextAttachment] as? TextLabel.Attachment,
-                    let swiftUIView = attachment.swiftUIView,
-                    let ctRect = region.rects.first
-                else { return nil }
-                let viewRect = layout.viewRect(fromLayoutRect: ctRect)
-                return AttachmentItem(id: region.stringRange.location, view: swiftUIView, viewRect: viewRect)
+            layout.highlightRegions.compactMap { region in
+                guard region.kind == .attachment, let attachment = region.attributes[.litextAttachment] as? TextLabel.Attachment, let swiftUIView = attachment.swiftUIView, let ctRect = region.rects.first else { return nil }
+                return AttachmentItem(id: region.stringRange.location, view: swiftUIView, viewRect: layout.viewRect(fromLayoutRect: ctRect))
             }
         }
 
-        private func resolveContent() -> NSAttributedString {
-            var env = EnvironmentValues()
-            env.litextBundle = litextBundle
-            return content.resolve(in: env)
-        }
-
         var body: some View {
-            let items = makeAttachmentItems()
-            let resolved = resolveContent()
+            let resolved = content.resolve(bundle: litextBundle)
             ZStack(alignment: .topLeading) {
                 if let img = renderedImage {
-                    // Present the bitmap at the scale it was rendered with.
                     Image(decorative: img, scale: renderedScale)
                 }
-                ForEach(items) { item in
+                ForEach(makeAttachmentItems()) { item in
                     item.view
                         .frame(width: item.viewRect.width, height: item.viewRect.height)
                         .offset(x: item.viewRect.minX, y: item.viewRect.minY)
@@ -333,31 +224,19 @@ import SwiftUI
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 GeometryReader { geo in
-                    // Snapshot the string: a key holding the caller's mutable string would
-                    // compare equal to itself after an in-place edit.
-                    let key = LayoutKey(
-                        width: geo.size.width,
-                        text: resolved.copy() as! NSAttributedString,
-                        scale: displayScale,
-                    )
+                    let key = LayoutKey(width: geo.size.width, text: resolved.copy() as! NSAttributedString, scale: displayScale)
                     Color.clear
                         .onAppear { updateLayout(for: key) }
-                        .onChange(of: key) { newKey in
-                            updateLayout(for: newKey)
-                        }
+                        .onChange(of: key) { updateLayout(for: $0) }
                 }
             }
         }
 
         private func updateLayout(for key: LayoutKey) {
-            let width = key.width
-            // An invalid width (NaN, negative or infinite) lays out and renders nothing.
-            guard width.isValidLayoutDimension, width > 0 else { return }
+            guard key.width.isValidLayoutDimension, key.width > 0 else { return }
             let newLayout = TextLabel.Layout(attributedString: key.text)
-            let suggested = newLayout.sizeThatFits(
-                CGSize(width: width, height: .greatestFiniteMagnitude),
-            )
-            let size = CGSize(width: width, height: max(1, suggested.height))
+            let suggested = newLayout.sizeThatFits(CGSize(width: key.width, height: .greatestFiniteMagnitude))
+            let size = CGSize(width: key.width, height: max(1, suggested.height))
             newLayout.containerSize = size
             newLayout.updateHighlightRegions()
             layout = newLayout
@@ -366,33 +245,14 @@ import SwiftUI
             renderedScale = key.scale
         }
 
-        private func renderToImage(
-            layout: TextLabel.Layout,
-            size: CGSize,
-            scale: CGFloat,
-        ) -> CGImage? {
+        private func renderToImage(layout: TextLabel.Layout, size: CGSize, scale: CGFloat) -> CGImage? {
             guard size.isValidLayoutSize, scale.isFinite, scale > 0 else { return nil }
-            // Round up so the last pixel row and column of glyphs are never clipped.
             let pw = Int((size.width * scale).rounded(.up))
             let ph = Int((size.height * scale).rounded(.up))
-            guard pw > 0, ph > 0 else { return nil }
-
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(
-                data: nil,
-                width: pw,
-                height: ph,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                    | CGBitmapInfo.byteOrder32Little.rawValue,
-            ) else { return nil }
-
+            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard pw > 0, ph > 0, let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo) else { return nil }
             ctx.scaleBy(x: scale, y: scale)
-            // TextLabel.Layout.draw(in:) expects a UIKit-style context (origin top-left).
-            // A raw CGContext has origin bottom-left, so pre-flip here to cancel
-            // the flip that draw(in:) will apply internally.
+            // Pre-flip raw bottom-left CGContext to match the top-left origin `draw(in:)` expects.
             ctx.translateBy(x: 0, y: size.height)
             ctx.scaleBy(x: 1, y: -1)
             layout.draw(in: ctx)
@@ -401,78 +261,44 @@ import SwiftUI
     }
 #endif
 
-// MARK: - Shared Initializers
-
 public extension TextLabel {
     /// Creates a label with a localized string key.
-    /// - Parameters:
-    ///   - key: The localized string key.
-    ///   - attributes: Text attributes to apply.
-    init(
-        _ key: LocalizedStringKey,
-        attributes: [NSAttributedString.Key: Any] = [:],
-    ) {
+    init(_ key: LocalizedStringKey, attributes: [NSAttributedString.Key: Any] = [:]) {
         content = .localizedKey(key, attributes: attributes)
     }
 
     /// Creates a label with a plain string.
-    /// - Parameters:
-    ///   - string: The string to display.
-    ///   - attributes: Text attributes to apply.
     @_disfavoredOverload
-    init(
-        _ string: String,
-        attributes: [NSAttributedString.Key: Any] = [:],
-    ) {
+    init(_ string: String, attributes: [NSAttributedString.Key: Any] = [:]) {
         content = .string(string, attributes: attributes)
     }
 
-    /// Creates a label with an NSAttributedString.
-    /// - Parameter attributedString: The attributed string to display.
+    /// Creates a label with an `NSAttributedString`.
     init(attributedString: NSAttributedString) {
         content = .attributedString(attributedString)
     }
 
-    /// Creates a label with an AttributedString.
-    /// - Parameter attributedString: The attributed string to display.
+    /// Creates a label with an `AttributedString`.
     init(attributedString: AttributedString) {
         content = .attributedString(NSAttributedString(attributedString))
     }
 }
-
-// MARK: - Content
 
 private enum Content {
     case attributedString(NSAttributedString)
     case localizedKey(LocalizedStringKey, attributes: [NSAttributedString.Key: Any])
     case string(String, attributes: [NSAttributedString.Key: Any])
 
-    func resolve(in environment: EnvironmentValues) -> NSAttributedString {
+    func resolve(bundle: Bundle?) -> NSAttributedString {
         switch self {
-        case let .attributedString(attrString):
-            return attrString
-
-        case let .localizedKey(key, attributes):
-            let resolvedString = key.resolve(in: environment)
-            return NSAttributedString(
-                string: resolvedString,
-                attributes: Self.withDefaults(attributes),
-            )
-
-        case let .string(string, attributes):
-            return NSAttributedString(
-                string: string,
-                attributes: Self.withDefaults(attributes),
-            )
+        case let .attributedString(attrString): attrString
+        case let .localizedKey(key, attrs): NSAttributedString(string: key.resolve(bundle: bundle), attributes: Self.withDefaults(attrs))
+        case let .string(text, attrs): NSAttributedString(string: text, attributes: Self.withDefaults(attrs))
         }
     }
 
-    private static func withDefaults(
-        _ attributes: [NSAttributedString.Key: Any],
-    ) -> [NSAttributedString.Key: Any] {
+    private static func withDefaults(_ attributes: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] {
         #if os(watchOS)
-            // On watchOS, PlatformFont/PlatformColor are not available.
-            // Users are expected to supply fully-attributed NSAttributedString.
             return attributes
         #else
             #if os(tvOS)
@@ -480,32 +306,16 @@ private enum Content {
             #else
                 let defaultFont = PlatformFont.systemFont(ofSize: PlatformFont.systemFontSize)
             #endif
-            var result: [NSAttributedString.Key: Any] = [
-                .font: defaultFont,
-                .foregroundColor: PlatformColor.label,
-            ]
-            for (key, value) in attributes {
-                result[key] = value
-            }
-            return result
+            return [.font: defaultFont, .foregroundColor: PlatformColor.label].merging(attributes) { _, new in new }
         #endif
     }
 }
 
-// MARK: - LocalizedStringKey Resolution
-
 extension LocalizedStringKey {
-    /// Resolves plain localized keys only. Interpolation and locale-specific
-    /// formatting embedded in `LocalizedStringKey` are not preserved.
-    func resolve(in environment: EnvironmentValues) -> String {
-        let mirror = Mirror(reflecting: self)
-        for child in mirror.children {
-            if child.label == "key", let key = child.value as? String {
-                let bundle = environment.litextBundle ?? .main
-                return NSLocalizedString(key, bundle: bundle, comment: "")
-            }
-        }
-        return String(describing: self)
+    /// Resolves plain localized keys only (interpolations are not preserved).
+    func resolve(bundle: Bundle?) -> String {
+        guard let key = Mirror(reflecting: self).children.first(where: { $0.label == "key" })?.value as? String else { return String(describing: self) }
+        return NSLocalizedString(key, bundle: bundle ?? .main, comment: "")
     }
 }
 
@@ -514,9 +324,7 @@ public extension EnvironmentValues {
 }
 
 public extension View {
-    /// Sets the bundle used for localizing strings in TextLabel.
-    /// - Parameter bundle: The bundle to use for localization.
-    /// - Returns: A view with the bundle environment value set.
+    /// Sets the bundle used for localizing strings in `TextLabel`.
     func litextBundle(_ bundle: Bundle) -> some View {
         environment(\.litextBundle, bundle)
     }
