@@ -23,6 +23,9 @@ jobs:
       - name: SwiftLint
         run: swiftlint --strict
 
+      - name: Repo policy rules
+        run: Script/check_repo_rules.sh
+
   build:
     runs-on: macos-26
     strategy:

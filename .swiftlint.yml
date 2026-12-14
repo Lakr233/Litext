@@ -20,3 +20,22 @@ disabled_rules:
   - trailing_comma
   - type_body_length
   - type_name
+
+custom_rules:
+  no_textkit_in_sources:
+    name: "No TextKit in Sources"
+    included: "Sources/.*\\.swift"
+    regex: '\b(NSTextLayoutManager|NSTextContentManager|NSLayoutManager|NSTextView)\b|\bUITextView\b(?!\.textDidBeginEditingNotification)'
+    message: "Litext is CoreText-only; do not reference TextKit types in Sources/."
+    severity: error
+  no_personal_paths:
+    name: "No Personal Paths"
+    regex: '(/Users/|/home/)'
+    message: "Do not hardcode personal or machine-specific paths in Swift files."
+    severity: error
+  final_line_renderer:
+    name: "Final lineRenderer on TextLabel.Layout"
+    included: "Sources/Litext/.*\\.swift"
+    regex: '\bpublic\s+var\s+lineRenderer\b'
+    message: "TextLabel.Layout.lineRenderer must stay `public final var lineRenderer` to avoid per-line dynamic dispatch."
+    severity: error
