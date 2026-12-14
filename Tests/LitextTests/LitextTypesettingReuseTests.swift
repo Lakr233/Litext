@@ -2,13 +2,6 @@
 //  Created by Litext Team.
 //  Copyright (c) 2025 Litext Team. All rights reserved.
 //
-//  A layout that reuses the lines of the previous string must lay the text out
-//  exactly as one that typesets the whole string. These tests stream rich text
-//  through both and compare them line by line.
-//
-//  Reproduce a fuzz failure with the seed it prints:
-//  `LITEXT_FUZZ_SEED=<seed> LITEXT_FUZZ_ITERATIONS=1 swift test --filter TypesettingReuse`.
-//
 
 import CoreText
 import Foundation
@@ -24,503 +17,235 @@ import Testing
 @MainActor
 @Suite("Typesetting reuse")
 struct LitextTypesettingReuseTests {
-    // MARK: - Text
+    private static let words = ["streaming", "text", "layout", "CoreText", "paragraph", "line", "glyph", "中文混排", "日本語の文章", "emoji 🎉", "👩‍👩‍👧", "a", "fine-grained", "tab\there"]
 
-    private struct Generator {
-        var state: UInt64
-
-        mutating func next() -> UInt64 {
-            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return state >> 33
-        }
-
-        mutating func next(_ bound: Int) -> Int {
-            Int(next() % UInt64(bound))
-        }
-    }
-
-    private static let words = [
-        "streaming", "text", "layout", "CoreText", "paragraph", "line", "glyph",
-        "中文混排", "日本語の文章", "emoji 🎉", "👩‍👩‍👧", "a", "fine-grained", "tab\there",
-    ]
-
-    /// A paragraph of a random kind: body, heading, quote-like indented text,
-    /// tight or loose line heights, an inline attachment or a link.
-    private static func paragraph(_ generator: inout Generator, attachments: [TextLabel.Attachment]) -> NSAttributedString {
+    private static func paragraph(_ rng: inout SeededGenerator, attachments: [TextLabel.Attachment]) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         var font = PlatformFont.systemFont(ofSize: 15)
-        switch generator.next(6) {
-        case 0:
-            font = PlatformFont.boldSystemFont(ofSize: 24)
-            style.paragraphSpacingBefore = 12
-            style.paragraphSpacing = 6
-        case 1:
-            style.headIndent = 18
-            style.firstLineHeadIndent = 18
-            style.paragraphSpacing = 4
-        case 2:
-            style.lineHeightMultiple = 1.4
-            style.paragraphSpacing = 10
-        case 3:
-            style.minimumLineHeight = 22
-            style.maximumLineHeight = 22
-        case 4:
-            style.firstLineHeadIndent = 24
-            style.lineSpacing = 3
-        default:
-            style.paragraphSpacing = 8
+        switch Int.random(in: 0 ..< 6, using: &rng) {
+        case 0: font = PlatformFont.boldSystemFont(ofSize: 24); style.paragraphSpacingBefore = 12; style.paragraphSpacing = 6
+        case 1: style.headIndent = 18; style.firstLineHeadIndent = 18; style.paragraphSpacing = 4
+        case 2: style.lineHeightMultiple = 1.4; style.paragraphSpacing = 10
+        case 3: style.minimumLineHeight = 22; style.maximumLineHeight = 22
+        case 4: style.firstLineHeadIndent = 24; style.lineSpacing = 3
+        default: style.paragraphSpacing = 8
         }
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style]
-        let text = NSMutableAttributedString()
-        for _ in 0 ..< 3 + generator.next(30) {
-            let word = words[generator.next(words.count)] + " "
-            switch generator.next(12) {
-            case 0:
-                var linked = attributes
-                linked[.link] = URL(string: "https://example.com")!
-                text.append(NSAttributedString(string: word, attributes: linked))
-            case 1:
-                var code = attributes
-                code[.font] = PlatformFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-                text.append(NSAttributedString(string: word, attributes: code))
-            case 2 where !attachments.isEmpty:
-                let attachment = attachments[generator.next(attachments.count)]
-                text.append(attachment.attributedString(attributes: attributes))
-            default:
-                text.append(NSAttributedString(string: word, attributes: attributes))
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style], text = NSMutableAttributedString()
+        for _ in 0 ..< Int.random(in: 3 ..< 33, using: &rng) {
+            let word = words.randomElement(using: &rng)! + " "
+            switch Int.random(in: 0 ..< 12, using: &rng) {
+            case 0: var a = attrs; a[.link] = URL(string: "https://example.com")!; text.append(NSAttributedString(string: word, attributes: a))
+            case 1: var a = attrs; a[.font] = PlatformFont.monospacedSystemFont(ofSize: 14, weight: .regular); text.append(NSAttributedString(string: word, attributes: a))
+            case 2 where !attachments.isEmpty: text.append(attachments.randomElement(using: &rng)!.attributedString(attributes: attrs))
+            default: text.append(NSAttributedString(string: word, attributes: attrs))
             }
         }
-        let separators = ["\n", "\n", "\n", "\r\n", "\u{2029}"]
-        text.append(NSAttributedString(string: separators[generator.next(separators.count)], attributes: attributes))
+        text.append(NSAttributedString(string: ["\n", "\n", "\n", "\r\n", "\u{2029}"].randomElement(using: &rng)!, attributes: attrs))
         return text
     }
 
-    // MARK: - Comparison
-
-    /// Measures and lays out `layout` the way `TextLabelView` does.
     private static func layOut(_ layout: TextLabel.Layout, width: CGFloat) {
-        let size = layout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        layout.containerSize = CGSize(width: width, height: ceil(size.height))
+        layout.containerSize = CGSize(width: width, height: ceil(layout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height))
         layout.updateHighlightRegions()
     }
 
-    /// Records every difference between two layouts of the same string.
     @discardableResult
-    private static func expectSameLayout(
-        _ reused: TextLabel.Layout,
-        _ fresh: TextLabel.Layout,
-        width: CGFloat,
-        context: String,
-        sourceLocation: SourceLocation = #_sourceLocation,
-    ) -> Bool {
+    private static func expectSameLayout(_ reused: TextLabel.Layout, _ fresh: TextLabel.Layout, width: CGFloat, context: String, sourceLocation: SourceLocation = #_sourceLocation) -> Bool {
         let probe = CGSize(width: width, height: .greatestFiniteMagnitude)
-        let reusedSize = reused.sizeThatFits(probe)
-        let freshSize = fresh.sizeThatFits(probe)
-        guard reusedSize == freshSize else {
-            Issue.record("size \(reusedSize) vs \(freshSize) — \(context)", sourceLocation: sourceLocation)
-            return false
-        }
-        let reusedLines = reused.layoutLines
-        let freshLines = fresh.layoutLines
-        guard reusedLines.count == freshLines.count else {
-            Issue.record("\(reusedLines.count) lines vs \(freshLines.count) — \(context)", sourceLocation: sourceLocation)
-            return false
-        }
-        for (lhs, rhs) in zip(reusedLines, freshLines) {
-            let originMatches = abs(lhs.baselineOrigin.x - rhs.baselineOrigin.x) < 1e-6
-                && abs(lhs.baselineOrigin.y - rhs.baselineOrigin.y) < 1e-6
-            let rectMatches = abs(lhs.rect.minY - rhs.rect.minY) < 1e-6
-                && abs(lhs.rect.height - rhs.rect.height) < 1e-6
-                && abs(lhs.rect.width - rhs.rect.width) < 1e-6
-            guard lhs.stringRange == rhs.stringRange, originMatches, rectMatches else {
-                Issue.record(
-                    "line \(lhs.index): \(lhs.stringRange) at \(lhs.baselineOrigin) \(lhs.rect) vs \(rhs.stringRange) at \(rhs.baselineOrigin) \(rhs.rect) — \(context)",
-                    sourceLocation: sourceLocation,
-                )
-                return false
+        guard reused.sizeThatFits(probe) == fresh.sizeThatFits(probe) else { Issue.record("size mismatch — \(context)", sourceLocation: sourceLocation); return false }
+        let rLines = reused.layoutLines, fLines = fresh.layoutLines
+        guard rLines.count == fLines.count else { Issue.record("\(rLines.count) vs \(fLines.count) lines — \(context)", sourceLocation: sourceLocation); return false }
+        for (l, r) in zip(rLines, fLines) {
+            guard l.stringRange == r.stringRange, abs(l.baselineOrigin.x - r.baselineOrigin.x) < 1e-6, abs(l.baselineOrigin.y - r.baselineOrigin.y) < 1e-6, abs(l.rect.minY - r.rect.minY) < 1e-6, abs(l.rect.height - r.rect.height) < 1e-6, abs(l.rect.width - r.rect.width) < 1e-6 else {
+                Issue.record("line \(l.index) differs — \(context)", sourceLocation: sourceLocation); return false
             }
         }
-        let reusedRegions = reused.highlightRegions.map(\.stringRange).sorted { $0.location < $1.location }
-        let freshRegions = fresh.highlightRegions.map(\.stringRange).sorted { $0.location < $1.location }
-        guard reusedRegions == freshRegions else {
-            Issue.record("highlight regions differ — \(context)", sourceLocation: sourceLocation)
-            return false
+        guard reused.highlightRegions.map(\.stringRange).sorted(by: { $0.location < $1.location }) == fresh.highlightRegions.map(\.stringRange).sorted(by: { $0.location < $1.location }) else {
+            Issue.record("highlight regions differ — \(context)", sourceLocation: sourceLocation); return false
         }
         return true
     }
 
-    private static func environmentInt(_ key: String) -> Int? {
-        ProcessInfo.processInfo.environment[key].flatMap(Int.init)
-    }
-
-    // MARK: - Streaming
-
-    @Test
-    func `streamed text lays out like text typeset whole`() async {
-        let seeds = Self.environmentInt("LITEXT_FUZZ_SEED").map { [UInt64($0)] } ?? (1 ... 6).map(UInt64.init)
-        let iterations = Self.environmentInt("LITEXT_FUZZ_ITERATIONS") ?? 1
-        var reusedLines = 0
-        for seed in seeds {
-            for iteration in 0 ..< iterations {
-                // Every other test on the main actor waits behind this one, and some of
-                // them are timed: let them in between documents. A document is the
-                // default; LITEXT_FUZZ_ITERATIONS asks for more.
-                await Task.yield()
-                var generator = Generator(state: seed &+ UInt64(iteration) &* 7919)
-                let attachments = [
-                    TextLabel.Attachment(size: CGSize(width: 18, height: 18), view: nil),
-                    TextLabel.Attachment(size: CGSize(width: 240, height: 64), view: nil),
-                ]
-                let document = NSMutableAttributedString()
-                for _ in 0 ..< 24 {
-                    document.append(Self.paragraph(&generator, attachments: attachments))
-                }
-                let width = CGFloat([180, 320, 375.5, 600][generator.next(4)])
-                var previous: TextLabel.Layout?
-                var cut = 0
-                while cut < document.length {
-                    cut = min(document.length, cut + 1 + generator.next(60))
-                    let prefix = document.attributedSubstring(from: NSRange(location: 0, length: cut))
-                    let reused = TextLabel.Layout(attributedString: prefix)
-                    if let previous {
-                        reused.reuseTypesetting(from: previous)
-                    }
-                    Self.layOut(reused, width: width)
-                    reusedLines += reused.reusedLineCount
-                    let fresh = TextLabel.Layout(attributedString: prefix)
-                    Self.layOut(fresh, width: width)
-                    let context = "seed \(seed) iteration \(iteration) width \(width) length \(cut)"
-                    guard Self.expectSameLayout(reused, fresh, width: width, context: context) else { return }
-                    previous = reused
-                }
-            }
+    private static func checkReuse(from original: NSAttributedString, to updated: NSAttributedString, fromWidth: CGFloat = 200, toWidth: CGFloat = 200, expectReused: Bool? = nil, context: String, beforeReuse: () -> Void = {}, sourceLocation: SourceLocation = #_sourceLocation) {
+        let previous = TextLabel.Layout(attributedString: original); layOut(previous, width: fromWidth)
+        beforeReuse()
+        let reused = TextLabel.Layout(attributedString: updated); reused.reuseTypesetting(from: previous); layOut(reused, width: toWidth)
+        let fresh = TextLabel.Layout(attributedString: updated); layOut(fresh, width: toWidth)
+        if let expectReused {
+            #expect(expectReused ? reused.reusedLineCount > 0 : reused.reusedLineCount == 0, "\(context)", sourceLocation: sourceLocation)
         }
-        // Without this the comparison could pass by never reusing anything.
-        #expect(reusedLines > 0)
+        expectSameLayout(reused, fresh, width: toWidth, context: context, sourceLocation: sourceLocation)
     }
 
-    @Test
-    func `a label streaming text reuses the lines before the change`() {
-        let label = TextLabelView()
-        label.frame = CGRect(x: 0, y: 0, width: 320, height: 2000)
-        var text = ""
-        var updatesReusingLines = 0
-        for index in 0 ..< 40 {
-            text += "Paragraph \(index) streams onto the end of the label, one piece after another.\n"
-            label.attributedText = NSAttributedString(string: text, attributes: [.font: PlatformFont.systemFont(ofSize: 15)])
-            _ = label.intrinsicContentSize
-            label.layoutNow()
-            if label.textLayout.reusedLineCount > 0 {
-                updatesReusingLines += 1
-            }
-        }
-        // Every few updates typeset the whole string again, to let go of earlier strings.
-        #expect(updatesReusingLines > 20)
-        let fresh = TextLabel.Layout(attributedString: label.attributedText)
-        fresh.containerSize = label.textLayout.containerSize
-        #expect(fresh.layoutLines.map(\.stringRange) == label.textLayout.layoutLines.map(\.stringRange))
-    }
-
-    // MARK: - When the lines cannot be reused
-
-    @Test
-    func `an edit before the end typesets again from the paragraph before it`() {
-        let attributes: [NSAttributedString.Key: Any] = [.font: PlatformFont.systemFont(ofSize: 15)]
-        let paragraphs = (0 ..< 12).map { "Paragraph \($0) with enough words to wrap at a narrow width.\n" }
-        let original = NSAttributedString(string: paragraphs.joined(), attributes: attributes)
-        var edited = paragraphs
-        edited[6] = "An edited paragraph in the middle.\n"
-        let editedString = NSAttributedString(string: edited.joined(), attributes: attributes)
-
-        let previous = TextLabel.Layout(attributedString: original)
-        Self.layOut(previous, width: 200)
-        let reused = TextLabel.Layout(attributedString: editedString)
-        reused.reuseTypesetting(from: previous)
-        Self.layOut(reused, width: 200)
-        let fresh = TextLabel.Layout(attributedString: editedString)
-        Self.layOut(fresh, width: 200)
-        #expect(reused.reusedLineCount > 0)
-        Self.expectSameLayout(reused, fresh, width: 200, context: "middle edit")
-    }
-
-    @Test
-    func `restyled text before the change is typeset again`() {
-        let text = (0 ..< 8).map { "Paragraph \($0) with some words.\n" }.joined()
-        let plain = NSAttributedString(string: text, attributes: [.font: PlatformFont.systemFont(ofSize: 15)])
-        let restyled = NSMutableAttributedString(attributedString: plain)
-        restyled.addAttribute(.font, value: PlatformFont.boldSystemFont(ofSize: 20), range: NSRange(location: 0, length: 9))
-        restyled.append(NSAttributedString(string: "More.", attributes: [.font: PlatformFont.systemFont(ofSize: 15)]))
-
-        let previous = TextLabel.Layout(attributedString: plain)
-        Self.layOut(previous, width: 200)
-        let reused = TextLabel.Layout(attributedString: restyled)
-        reused.reuseTypesetting(from: previous)
-        Self.layOut(reused, width: 200)
-        let fresh = TextLabel.Layout(attributedString: restyled)
-        Self.layOut(fresh, width: 200)
-        #expect(reused.reusedLineCount == 0)
-        Self.expectSameLayout(reused, fresh, width: 200, context: "restyled prefix")
-    }
-
-    @Test
-    func `an attachment that changed size before the change is typeset again`() {
-        let attachment = TextLabel.Attachment(size: CGSize(width: 40, height: 20), view: nil)
-        let attributes: [NSAttributedString.Key: Any] = [.font: PlatformFont.systemFont(ofSize: 15)]
-        let text = NSMutableAttributedString(string: "Before.\n", attributes: attributes)
-        text.append(attachment.attributedString(attributes: attributes))
-        text.append(NSAttributedString(string: "\nAfter the attachment.\nTail paragraph.\n", attributes: attributes))
-
-        let previous = TextLabel.Layout(attributedString: text)
-        Self.layOut(previous, width: 200)
-        attachment.size = CGSize(width: 40, height: 80)
-        let longer = NSMutableAttributedString(attributedString: text)
-        longer.append(NSAttributedString(string: "More.", attributes: attributes))
-        let reused = TextLabel.Layout(attributedString: longer)
-        reused.reuseTypesetting(from: previous)
-        Self.layOut(reused, width: 200)
-        let fresh = TextLabel.Layout(attributedString: longer)
-        Self.layOut(fresh, width: 200)
-        Self.expectSameLayout(reused, fresh, width: 200, context: "resized attachment")
-    }
-
-    @Test
-    func `a layout at another width typesets the whole string`() {
-        let attributes: [NSAttributedString.Key: Any] = [.font: PlatformFont.systemFont(ofSize: 15)]
-        let text = (0 ..< 8).map { "Paragraph \($0) with some words to wrap.\n" }.joined()
-        let previous = TextLabel.Layout(attributedString: NSAttributedString(string: text, attributes: attributes))
-        Self.layOut(previous, width: 200)
-        let longer = NSAttributedString(string: text + "More.", attributes: attributes)
-        let reused = TextLabel.Layout(attributedString: longer)
-        reused.reuseTypesetting(from: previous)
-        Self.layOut(reused, width: 260)
-        #expect(reused.reusedLineCount == 0)
-        let fresh = TextLabel.Layout(attributedString: longer)
-        Self.layOut(fresh, width: 260)
-        Self.expectSameLayout(reused, fresh, width: 260, context: "other width")
-    }
-
-    // MARK: - Typesetting in passes
-
-    /// A policy that typesets everything in one frame, as a string without attachments is.
     private static let onePass = TextLabel.Layout.PassPolicy(workPerPass: .max / 4, minimumPassLength: 0, maximumPasses: 1)
 
-    private static func document(
-        _ generator: inout Generator,
-        paragraphs: Int,
-        attachments: [TextLabel.Attachment],
-    ) -> NSMutableAttributedString {
-        let document = NSMutableAttributedString()
-        for _ in 0 ..< paragraphs {
-            document.append(paragraph(&generator, attachments: attachments))
-        }
-        return document
+    private static func document(_ rng: inout SeededGenerator, paragraphs: Int, attachments: [TextLabel.Attachment]) -> NSMutableAttributedString {
+        let doc = NSMutableAttributedString()
+        (0 ..< paragraphs).forEach { _ in doc.append(paragraph(&rng, attachments: attachments)) }
+        return doc
     }
 
-    @Test
-    func `text typeset in passes lays out like text typeset in one frame`() async {
-        let seeds = Self.environmentInt("LITEXT_FUZZ_SEED").map { [UInt64($0)] } ?? (1 ... 3).map(UInt64.init)
-        let iterations = Self.environmentInt("LITEXT_FUZZ_ITERATIONS") ?? 1
-        var mostPasses = 0
-        for seed in seeds {
-            for iteration in 0 ..< iterations {
-                // Every other test on the main actor waits behind this one, and some of
-                // them are timed: let them in between documents. A document is the
-                // default; LITEXT_FUZZ_ITERATIONS asks for more.
-                await Task.yield()
-                var generator = Generator(state: seed &+ UInt64(iteration) &* 104_729)
-                let attachments = [
-                    TextLabel.Attachment(size: CGSize(width: 18, height: 18), view: nil),
-                    TextLabel.Attachment(size: CGSize(width: 240, height: 64), view: nil),
-                ]
-                // Long enough for CoreText to typeset it as a long string, most of the time.
-                let text = Self.document(&generator, paragraphs: 60 + generator.next(120), attachments: attachments)
-                if generator.next(3) == 0 {
-                    // No separator after the last paragraph.
-                    text.deleteCharacters(in: NSRange(location: text.length - 1, length: 1))
-                }
-                for width in [180, 375.5, 600] as [CGFloat] {
-                    for work in [8, 40, 400, 4000] {
-                        let passes = TextLabel.Layout(attributedString: text)
-                        passes.passPolicy = .init(
-                            workPerPass: work,
-                            minimumPassLength: generator.next(3) * 40,
-                            maximumPasses: [3, 12, 1000][generator.next(3)],
-                        )
-                        Self.layOut(passes, width: width)
-                        mostPasses = max(mostPasses, passes.typesettingPassCount)
-                        let whole = TextLabel.Layout(attributedString: text)
-                        whole.passPolicy = Self.onePass
-                        Self.layOut(whole, width: width)
-                        #expect(whole.typesettingPassCount == 1)
-                        let context = "seed \(seed) iteration \(iteration) width \(width) work \(work)"
-                        guard Self.expectSameLayout(passes, whole, width: width, context: context) else { return }
-                    }
-                }
-            }
-        }
-        // Without this the comparison could pass by never typesetting in passes.
-        #expect(mostPasses > 8)
-    }
-
-    /// A resize lays the same layout out at one width after another, and each pass
-    /// keeps its framesetter from the width before.
-    @Test
-    func `text typeset in passes at one width after another lays out like one frame at each`() async {
-        let seeds = Self.environmentInt("LITEXT_FUZZ_SEED").map { [UInt64($0)] } ?? (1 ... 3).map(UInt64.init)
-        let iterations = Self.environmentInt("LITEXT_FUZZ_ITERATIONS") ?? 1
-        var mostPasses = 0
-        for seed in seeds {
-            for iteration in 0 ..< iterations {
-                // Every other test on the main actor waits behind this one, and some of
-                // them are timed: let them in between documents. A document is the
-                // default; LITEXT_FUZZ_ITERATIONS asks for more.
-                await Task.yield()
-                var generator = Generator(state: seed &+ UInt64(iteration) &* 15_485_863)
-                let attachments = [
-                    TextLabel.Attachment(size: CGSize(width: 18, height: 18), view: nil),
-                    TextLabel.Attachment(size: CGSize(width: 240, height: 64), view: nil),
-                ]
-                let text = Self.document(&generator, paragraphs: 60 + generator.next(60), attachments: attachments)
-                let passes = TextLabel.Layout(attributedString: text)
-                passes.passPolicy = .init(workPerPass: [8, 40, 400][generator.next(3)], minimumPassLength: 40, maximumPasses: 12)
-                var widths: [CGFloat] = [600, 596, 180, 375.5, 600]
-                widths += (0 ..< 3).map { _ in CGFloat(160 + generator.next(500)) }
-                for (step, width) in widths.enumerated() {
-                    if step == 6 {
-                        // Asked to forget everything, the layout builds its passes anew.
-                        passes.invalidateLayout()
-                    }
-                    Self.layOut(passes, width: width)
-                    mostPasses = max(mostPasses, passes.typesettingPassCount)
-                    let whole = TextLabel.Layout(attributedString: text)
-                    whole.passPolicy = Self.onePass
-                    Self.layOut(whole, width: width)
-                    let context = "seed \(seed) iteration \(iteration) step \(step) width \(width)"
-                    guard Self.expectSameLayout(passes, whole, width: width, context: context) else { return }
-                }
-            }
-        }
-        #expect(mostPasses > 4)
-    }
-
-    @Test
-    func `text streamed in passes lays out like text typeset whole`() async {
-        let seeds = Self.environmentInt("LITEXT_FUZZ_SEED").map { [UInt64($0)] } ?? [UInt64(1)]
-        let iterations = Self.environmentInt("LITEXT_FUZZ_ITERATIONS") ?? 1
+    @Test func `streamed text lays out like text typeset whole`() async throws {
+        let seeds = StressMode.environment["LITEXT_FUZZ_SEED"].flatMap(UInt64.init).map { [$0] } ?? Array(1 ... 6)
+        let iterations = StressMode.environment["LITEXT_FUZZ_ITERATIONS"].flatMap(Int.init) ?? 1
         var reusedLines = 0
-        var foldedUpdates = 0
         for seed in seeds {
-            for iteration in 0 ..< iterations {
-                // Every other test on the main actor waits behind this one, and some of
-                // them are timed: let them in between documents. A document is the
-                // default; LITEXT_FUZZ_ITERATIONS asks for more.
+            for iter in 0 ..< iterations {
                 await Task.yield()
-                var generator = Generator(state: seed &+ UInt64(iteration) &* 15_485_863)
-                let attachments = [
-                    TextLabel.Attachment(size: CGSize(width: 18, height: 18), view: nil),
-                    TextLabel.Attachment(size: CGSize(width: 240, height: 64), view: nil),
-                ]
-                let document = Self.document(&generator, paragraphs: 110, attachments: attachments)
-                let width = CGFloat([180, 320, 375.5, 600][generator.next(4)])
-                let policy = TextLabel.Layout.PassPolicy(
-                    workPerPass: [20, 200, 2000][generator.next(3)],
-                    minimumPassLength: generator.next(2) * 60,
-                    maximumPasses: [4, 12, 1000][generator.next(3)],
-                )
-                var previous: TextLabel.Layout?
-                var cut = 0
-                while cut < document.length {
-                    cut = min(document.length, cut + 1 + generator.next(400))
-                    let prefix = document.attributedSubstring(from: NSRange(location: 0, length: cut))
+                var rng = SeededGenerator(seed: seed &+ UInt64(iter) &* 7919)
+                let attachments = [TextLabel.Attachment(size: CGSize(width: 18, height: 18)), TextLabel.Attachment(size: CGSize(width: 240, height: 64))]
+                let doc = Self.document(&rng, paragraphs: 24, attachments: attachments)
+                let width: CGFloat = try #require([180, 320, 375.5, 600].randomElement(using: &rng))
+                var previous: TextLabel.Layout?, cut = 0
+                while cut < doc.length {
+                    cut = min(doc.length, cut + Int.random(in: 1 ... 60, using: &rng))
+                    let prefix = doc.attributedSubstring(from: NSRange(location: 0, length: cut))
                     let reused = TextLabel.Layout(attributedString: prefix)
-                    reused.passPolicy = policy
                     if let previous {
                         reused.reuseTypesetting(from: previous)
                     }
-                    Self.layOut(reused, width: width)
-                    reusedLines += reused.reusedLineCount
-                    if let previous, reused.reusedLineCount > 0,
-                       reused.typesettingPassCount <= previous.typesettingPassCount
-                    {
-                        foldedUpdates += 1
-                    }
-                    let fresh = TextLabel.Layout(attributedString: prefix)
-                    fresh.passPolicy = Self.onePass
-                    Self.layOut(fresh, width: width)
-                    let context = "seed \(seed) iteration \(iteration) width \(width) length \(cut) work \(policy.workPerPass)"
-                    guard Self.expectSameLayout(reused, fresh, width: width, context: context) else { return }
+                    Self.layOut(reused, width: width); reusedLines += reused.reusedLineCount
+                    let fresh = TextLabel.Layout(attributedString: prefix); Self.layOut(fresh, width: width)
+                    guard Self.expectSameLayout(reused, fresh, width: width, context: "seed \(seed) iter \(iter) width \(width) len \(cut)") else { return }
                     previous = reused
                 }
             }
         }
         #expect(reusedLines > 0)
-        // An update that reused lines without adding a pass folded one into its own.
-        #expect(foldedUpdates > 0)
     }
 
-    @Test
-    func `a stream typeset in passes never typesets the whole string again`() {
-        var generator = Generator(state: 42)
-        let attachments = [TextLabel.Attachment(size: CGSize(width: 18, height: 18), view: nil)]
-        let policy = TextLabel.Layout.PassPolicy(workPerPass: 2000, minimumPassLength: 200, maximumPasses: 12)
-        let document = NSMutableAttributedString()
-        var previous: TextLabel.Layout?
-        var updatesFromScratch = 0
-        for _ in 0 ..< 240 {
-            document.append(Self.paragraph(&generator, attachments: attachments))
-            let layout = TextLabel.Layout(attributedString: document)
-            layout.passPolicy = policy
-            if let previous {
-                layout.reuseTypesetting(from: previous)
+    @Test func `invalidation scenarios and retained-text memory bound`() {
+        let paras = (0 ..< 12).map { "Paragraph \($0) with enough words to wrap at a narrow width.\n" }
+        var edited = paras; edited[6] = "An edited paragraph in the middle.\n"
+        Self.checkReuse(from: testText(paras.joined(), size: 15), to: testText(edited.joined(), size: 15), expectReused: true, context: "middle edit")
+
+        let plain = testText((0 ..< 8).map { "Paragraph \($0) with some words.\n" }.joined(), size: 15)
+        let restyled = NSMutableAttributedString(attributedString: plain)
+        restyled.addAttribute(.font, value: PlatformFont.boldSystemFont(ofSize: 20), range: NSRange(location: 0, length: 9))
+        restyled.append(testText("More.", size: 15))
+        Self.checkReuse(from: plain, to: restyled, expectReused: false, context: "restyled prefix")
+
+        let att = TextLabel.Attachment(size: CGSize(width: 40, height: 20)), font = PlatformFont.systemFont(ofSize: 15)
+        let attText = NSMutableAttributedString(attributedString: testText("Before.\n", font: font))
+        attText.append(att.attributedString(attributes: [.font: font])); attText.append(testText("\nAfter the attachment.\nTail paragraph.\n", font: font))
+        let longerAtt = NSMutableAttributedString(attributedString: attText); longerAtt.append(testText("More.", font: font))
+        Self.checkReuse(from: attText, to: longerAtt, context: "resized attachment") { att.size = CGSize(width: 40, height: 80) }
+
+        let wrap = (0 ..< 8).map { "Paragraph \($0) with some words to wrap.\n" }.joined()
+        Self.checkReuse(from: testText(wrap, size: 15), to: testText(wrap + "More.", size: 15), fromWidth: 200, toWidth: 260, expectReused: false, context: "other width")
+
+        var memText = ""; var prev: TextLabel.Layout?
+        for i in 0 ..< 300 {
+            memText += "Paragraph \(i) streams in.\n"
+            let l = TextLabel.Layout(attributedString: testText(memText, size: 15))
+            if let prev {
+                l.reuseTypesetting(from: prev)
             }
-            Self.layOut(layout, width: 320)
-            // CoreText typesets a short string another way, and it is typeset whole.
-            if document.length > 12000, layout.reusedLineCount == 0 {
+            Self.layOut(l, width: 300)
+            #expect(l.retainedTextLength <= 4 * (memText as NSString).length)
+            prev = l
+        }
+
+        #if !os(watchOS)
+            let label = TextLabelView(); label.frame = CGRect(x: 0, y: 0, width: 320, height: 2000)
+            var streamed = "", reusedUpdates = 0
+            for i in 0 ..< 40 {
+                streamed += "Paragraph \(i) streams onto the end of the label, one piece after another.\n"
+                label.attributedText = testText(streamed, size: 15); _ = label.intrinsicContentSize; performLayoutPass(label)
+                if label.textLayout.reusedLineCount > 0 {
+                    reusedUpdates += 1
+                }
+            }
+            #expect(reusedUpdates > 20)
+            let fresh = makeTestLayout(label.attributedText, width: label.textLayout.containerSize.width, height: label.textLayout.containerSize.height)
+            #expect(fresh.layoutLines.map(\.stringRange) == label.textLayout.layoutLines.map(\.stringRange))
+        #endif
+    }
+
+    private static func layOutOnePass(_ text: NSAttributedString, width: CGFloat) -> TextLabel.Layout {
+        let whole = TextLabel.Layout(attributedString: text); whole.passPolicy = onePass; layOut(whole, width: width); return whole
+    }
+
+    @Test func `multi-pass typesetting matches one-pass across widths, resizes, and invalidation`() async throws {
+        let seeds = StressMode.environment["LITEXT_FUZZ_SEED"].flatMap(UInt64.init).map { [$0] } ?? Array(1 ... 3)
+        let iterations = StressMode.environment["LITEXT_FUZZ_ITERATIONS"].flatMap(Int.init) ?? 1
+        let attachments = [TextLabel.Attachment(size: CGSize(width: 18, height: 18)), TextLabel.Attachment(size: CGSize(width: 240, height: 64))]
+        var mostStatic = 0, mostResized = 0
+        for seed in seeds {
+            for iter in 0 ..< iterations {
+                await Task.yield()
+                var rng = SeededGenerator(seed: seed &+ UInt64(iter) &* 104_729)
+                let text = Self.document(&rng, paragraphs: 60 + Int.random(in: 0 ..< 120, using: &rng), attachments: attachments)
+                if Int.random(in: 0 ..< 3, using: &rng) == 0 {
+                    text.deleteCharacters(in: NSRange(location: text.length - 1, length: 1))
+                }
+                for width: CGFloat in [180, 375.5, 600] {
+                    for work in [8, 40, 400, 4000] {
+                        let passes = TextLabel.Layout(attributedString: text)
+                        passes.passPolicy = try .init(workPerPass: work, minimumPassLength: Int.random(in: 0 ..< 3, using: &rng) * 40, maximumPasses: #require([3, 12, 1000].randomElement(using: &rng)))
+                        Self.layOut(passes, width: width); mostStatic = max(mostStatic, passes.typesettingPassCount)
+                        let whole = Self.layOutOnePass(text, width: width); #expect(whole.typesettingPassCount == 1)
+                        guard Self.expectSameLayout(passes, whole, width: width, context: "seed \(seed) iter \(iter) width \(width) work \(work)") else { return }
+                    }
+                }
+                await Task.yield()
+                var rRng = SeededGenerator(seed: seed &+ UInt64(iter) &* 15_485_863)
+                let resizeText = Self.document(&rRng, paragraphs: 60 + Int.random(in: 0 ..< 60, using: &rRng), attachments: attachments)
+                let resized = TextLabel.Layout(attributedString: resizeText)
+                resized.passPolicy = try .init(workPerPass: #require([8, 40, 400].randomElement(using: &rRng)), minimumPassLength: 40, maximumPasses: 12)
+                let widths: [CGFloat] = [600, 596, 180, 375.5, 600] + (0 ..< 3).map { _ in CGFloat(160 + Int.random(in: 0 ..< 500, using: &rRng)) }
+                for (step, width) in widths.enumerated() {
+                    if step == 6 {
+                        resized.invalidateLayout()
+                    }
+                    Self.layOut(resized, width: width); mostResized = max(mostResized, resized.typesettingPassCount)
+                    guard Self.expectSameLayout(resized, Self.layOutOnePass(resizeText, width: width), width: width, context: "resize seed \(seed) iter \(iter) step \(step) width \(width)") else { return }
+                }
+            }
+        }
+        #expect(mostStatic > 8 && mostResized > 4)
+    }
+
+    @Test func `streamed multi-pass text matches one-pass, folds updates, and stays bounded`() async throws {
+        let seeds = StressMode.environment["LITEXT_FUZZ_SEED"].flatMap(UInt64.init).map { [$0] } ?? [UInt64(1)]
+        let iterations = StressMode.environment["LITEXT_FUZZ_ITERATIONS"].flatMap(Int.init) ?? 1
+        var reusedLines = 0, foldedUpdates = 0
+        for seed in seeds {
+            for iter in 0 ..< iterations {
+                await Task.yield()
+                var rng = SeededGenerator(seed: seed &+ UInt64(iter) &* 15_485_863)
+                let doc = Self.document(&rng, paragraphs: 110, attachments: [TextLabel.Attachment(size: CGSize(width: 18, height: 18)), TextLabel.Attachment(size: CGSize(width: 240, height: 64))])
+                let width: CGFloat = try #require([180, 320, 375.5, 600].randomElement(using: &rng))
+                let policy = try TextLabel.Layout.PassPolicy(workPerPass: #require([20, 200, 2000].randomElement(using: &rng)), minimumPassLength: Int.random(in: 0 ..< 2, using: &rng) * 60, maximumPasses: #require([4, 12, 1000].randomElement(using: &rng)))
+                var prev: TextLabel.Layout?, cut = 0
+                while cut < doc.length {
+                    cut = min(doc.length, cut + Int.random(in: 1 ... 400, using: &rng))
+                    let prefix = doc.attributedSubstring(from: NSRange(location: 0, length: cut))
+                    let reused = TextLabel.Layout(attributedString: prefix); reused.passPolicy = policy
+                    prev.map(reused.reuseTypesetting(from:)); Self.layOut(reused, width: width); reusedLines += reused.reusedLineCount
+                    if let prev, reused.reusedLineCount > 0, reused.typesettingPassCount <= prev.typesettingPassCount {
+                        foldedUpdates += 1
+                    }
+                    guard Self.expectSameLayout(reused, Self.layOutOnePass(prefix, width: width), width: width, context: "stream-pass seed \(seed) iter \(iter) width \(width) len \(cut) work \(policy.workPerPass)") else { return }
+                    prev = reused
+                }
+            }
+        }
+        #expect(reusedLines > 0 && foldedUpdates > 0)
+
+        var rng = SeededGenerator(seed: 42), doc = NSMutableAttributedString(), prev: TextLabel.Layout?, updatesFromScratch = 0
+        let attachments = [TextLabel.Attachment(size: CGSize(width: 18, height: 18))]
+        let policy = TextLabel.Layout.PassPolicy(workPerPass: 2000, minimumPassLength: 200, maximumPasses: 12)
+        for _ in 0 ..< 240 {
+            doc.append(Self.paragraph(&rng, attachments: attachments))
+            let layout = TextLabel.Layout(attributedString: doc); layout.passPolicy = policy
+            prev.map(layout.reuseTypesetting(from:)); Self.layOut(layout, width: 320)
+            if doc.length > 12000, layout.reusedLineCount == 0 {
                 updatesFromScratch += 1
             }
-            // What the lines keep alive stays within the allowance all the way.
-            #expect(layout.retainedTextLength <= (4 + 2 * policy.maximumPasses) * document.length)
-            previous = layout
+            #expect(layout.retainedTextLength <= (4 + 2 * policy.maximumPasses) * doc.length); prev = layout
         }
-        #expect(updatesFromScratch == 0)
-
-        // Typeset whole, the same string takes no more passes than the policy allows.
-        let whole = TextLabel.Layout(attributedString: document)
-        whole.passPolicy = policy
-        Self.layOut(whole, width: 320)
-        #expect(whole.typesettingPassCount > 4)
-        #expect(whole.typesettingPassCount <= policy.maximumPasses)
-    }
-
-    // MARK: - Memory
-
-    @Test
-    func `the lines never keep much more text alive than they show`() {
-        let attributes: [NSAttributedString.Key: Any] = [.font: PlatformFont.systemFont(ofSize: 15)]
-        var text = ""
-        var previous: TextLabel.Layout?
-        for index in 0 ..< 300 {
-            text += "Paragraph \(index) streams in.\n"
-            let layout = TextLabel.Layout(attributedString: NSAttributedString(string: text, attributes: attributes))
-            if let previous {
-                layout.reuseTypesetting(from: previous)
-            }
-            Self.layOut(layout, width: 300)
-            let length = (text as NSString).length
-            #expect(layout.retainedTextLength <= 4 * length)
-            previous = layout
-        }
-    }
-}
-
-private extension TextLabelView {
-    func layoutNow() {
-        #if canImport(UIKit)
-            setNeedsLayout()
-            layoutIfNeeded()
-        #elseif canImport(AppKit)
-            needsLayout = true
-            layoutSubtreeIfNeeded()
-        #endif
+        let whole = TextLabel.Layout(attributedString: doc); whole.passPolicy = policy; Self.layOut(whole, width: 320)
+        #expect(updatesFromScratch == 0 && whole.typesettingPassCount > 4 && whole.typesettingPassCount <= policy.maximumPasses)
     }
 }

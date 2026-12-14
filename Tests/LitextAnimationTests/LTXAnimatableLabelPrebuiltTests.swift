@@ -13,304 +13,158 @@
     @MainActor
     @Suite("Animatable label prebuilt layout and fast paths")
     struct LTXAnimatableLabelPrebuiltTests {
+        private func apply(_ doc: NSAttributedString, to label: LTXAnimatableLabel, prepared: Bool, animated: Bool, measure: Bool = true) {
+            if prepared {
+                label.setPreparedLayout(.prepare(attributedString: doc, fittingWidth: 320), animated: animated)
+            } else {
+                let layout = TextLabel.Layout(attributedString: doc)
+                _ = measure ? layout.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)) : .zero
+                label.setTextLayout(layout, animated: animated)
+            }
+        }
+
+        private func expectReleased(_ body: (TestWindow) -> [AnyObject]) {
+            let window = makeWindow()
+            let refs = autoreleasepool { body(window).map(WeakBox.init) }
+            evictCoreTextLastTypesetAttributes()
+            #expect(refs.allSatisfy { $0.value == nil })
+        }
+
         @Test
         func `setTextLayout and setPreparedLayout preserve animation routing and skip policy when animated is false`() {
-            let animator = RecordingAnimator()
-            let window = makeWindow()
-            let label = makeLabel("Initial", animator: animator)
+            let host = makeHostedLabel("Initial")
             var policyCalls = 0
-            label.animationPolicy = LTXClosureAnimationPolicy { _ in
-                policyCalls += 1
-                return true
+            host.label.animationPolicy = LTXClosureAnimationPolicy { _ in policyCalls += 1; return true }
+
+            for (string, prepared) in [
+                ("First prebuilt bubble with 中文混排 and multiple words.", false),
+                ("Second prepared bubble with 中文混排 and inline code.", true),
+            ] {
+                apply(text(string), to: host.label, prepared: prepared, animated: false); performLayoutPass(host.label)
+                #expect(policyCalls == 0 && !host.label.isAnimating && host.label.textLayout is LTXAnimatableTextLayout)
             }
-            addToWindow(label, window)
 
-            let firstDoc = text("First prebuilt bubble with 中文混排 and multiple words.")
-            let prebuilt = TextLabel.Layout(attributedString: firstDoc)
-            _ = prebuilt.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
-
-            label.setTextLayout(prebuilt, animated: false)
-            performLayoutPass(label)
-            #expect(policyCalls == 0)
-            #expect(!label.isAnimating)
-            #expect(label.textLayout is LTXAnimatableTextLayout)
-
-            let secondDoc = text("Second prepared bubble with 中文混排 and inline code.")
-            let prepared = TextLabel.PreparedLayout.prepare(attributedString: secondDoc, fittingWidth: 320)
-            label.setPreparedLayout(prepared, animated: false)
-            performLayoutPass(label)
-            #expect(policyCalls == 0)
-            #expect(!label.isAnimating)
-            #expect(label.textLayout is LTXAnimatableTextLayout)
-
-            // Subsequent animated update still routes lines through LTXAnimatableTextLayout.
             let thirdDoc = text("Second prepared bubble with 中文混排 and inline code. More text!")
-            let preparedThird = TextLabel.PreparedLayout.prepare(attributedString: thirdDoc, fittingWidth: 320)
-            label.setPreparedLayout(preparedThird, animated: true)
-            performLayoutPass(label)
-            #expect(policyCalls == 1)
-            #expect(label.isAnimating)
-            #expect(label.textLayout is LTXAnimatableTextLayout)
-            #expect(!label.animationRegion.isNull)
+            apply(thirdDoc, to: host.label, prepared: true, animated: true); performLayoutPass(host.label)
+            #expect(policyCalls == 1 && host.label.isAnimating && host.label.textLayout is LTXAnimatableTextLayout && !host.label.animationRegion.isNull)
 
-            let plain = TextLabelView(attributedText: thirdDoc)
-            plain.frame = label.frame
-            performLayoutPass(plain)
-            label.finishAnimations()
-            #expect(renderedBytes(label) == renderedBytes(plain))
+            let plain = makePlainLabel(thirdDoc, frame: host.label.frame)
+            host.label.finishAnimations()
+            #expect(renderedBytes(host.label) == renderedBytes(plain))
         }
 
         @Test
         func `declining closure policy skips animation and releases label cleanly`() {
-            weak var weakLabel: LTXAnimatableLabel?
-            weak var weakAnimator: RecordingAnimator?
-            let window = makeWindow()
-
-            autoreleasepool {
-                let animator = RecordingAnimator()
-                let label = makeLabel("First", animator: animator)
+            expectReleased { window in
+                let animator = RecordingAnimator(), label = makeLabel("First", animator: animator)
                 var policyCalls = 0
-                label.animationPolicy = LTXClosureAnimationPolicy { _ in
-                    policyCalls += 1
-                    return false
-                }
+                label.animationPolicy = LTXClosureAnimationPolicy { _ in policyCalls += 1; return false }
                 addToWindow(label, window)
 
-                label.attributedText = text("Second message without animation")
-                performLayoutPass(label)
-                #expect(policyCalls == 1)
-                #expect(!label.isAnimating)
-                #expect(animator.contexts.isEmpty)
+                label.attributedText = text("Second message without animation"); performLayoutPass(label)
+                #expect(policyCalls == 1 && !label.isAnimating && animator.contexts.isEmpty)
 
-                // Verify accepting policy snapshots prefersReducedMotion at change time
-                // without creating a retain cycle back to the label.
+                // Accepting policy snapshots prefersReducedMotion at change time without retaining the label.
                 label.animationPolicy = LTXClosureAnimationPolicy { _ in true }
                 label.reducedMotionOverride = true
                 label.attributedText = text("Second message without animation and more")
                 label.reducedMotionOverride = false
                 #expect(animator.contexts.last?.prefersReducedMotion == true)
 
-                weakLabel = label
-                weakAnimator = animator
                 label.removeFromSuperview()
+                return [label, animator]
             }
-
-            evictCoreTextLastTypesetAttributes()
-            #expect(weakLabel == nil)
-            #expect(weakAnimator == nil)
         }
 
         @Test
         func `default policy fast path handles identity change and off-window without animating`() {
-            let animator = RecordingAnimator()
-            let window = makeWindow()
-            let label = makeLabel(animator: animator)
-            label.animationIdentity = "A"
-            addToWindow(label, window)
+            let animator = RecordingAnimator(), window = makeWindow(), label = makeLabel(animator: animator)
+            label.animationIdentity = "A"; addToWindow(label, window)
 
-            // Gaining an identity does not animate.
             label.attributedText = text("Bubble A")
-            #expect(!label.isAnimating)
-            #expect(animator.contexts.isEmpty)
+            #expect(!label.isAnimating && animator.contexts.isEmpty)
 
-            // Same identity append animates.
             label.attributedText = text("Bubble A streamed")
-            #expect(label.isAnimating)
-            #expect(animator.contexts.count == 1)
+            #expect(label.isAnimating && animator.contexts.count == 1)
 
-            // Identity change declines and finishes active animation immediately.
-            label.animationIdentity = "B"
-            label.attributedText = text("Bubble B recycled")
-            #expect(!label.isAnimating)
-            #expect(animator.contexts.count == 1)
+            label.animationIdentity = "B"; label.attributedText = text("Bubble B recycled")
+            #expect(!label.isAnimating && animator.contexts.count == 1)
 
-            // Off-window append declines.
-            label.removeFromSuperview()
-            label.attributedText = text("Bubble B recycled offscreen")
-            #expect(!label.isAnimating)
-            #expect(animator.contexts.count == 1)
+            label.removeFromSuperview(); label.attributedText = text("Bubble B recycled offscreen")
+            #expect(!label.isAnimating && animator.contexts.count == 1)
         }
 
         @Test
-        func `setTextLayout and setPreparedLayout obey both true and false animation policy outcomes`() {
-            let animator = RecordingAnimator()
-            let window = makeWindow()
-            let label = makeLabel("Base message", animator: animator)
-            var allowAnimation = true
-            var policyCalls = 0
-            label.animationPolicy = LTXClosureAnimationPolicy { _ in
-                policyCalls += 1
-                return allowAnimation
+        func `setTextLayout and setPreparedLayout obey both true and false animation policy outcomes`() throws {
+            let host = makeHostedLabel("Base message")
+            var policyCalls = 0, expectedContexts = 0
+
+            let steps = [
+                ("Base message + step 1 via setTextLayout", false, true),
+                ("Base message + step 1 via setTextLayout + step 2 declined", false, false),
+                ("Base message + step 1 via setTextLayout + step 2 declined + step 3 prepared", true, true),
+                ("Completely replaced prepared bubble with policy false", true, false),
+            ]
+            for (index, (string, prepared, allow)) in steps.enumerated() {
+                let finishBefore = host.animator.finishCount
+                host.label.animationPolicy = LTXClosureAnimationPolicy { _ in policyCalls += 1; return allow }
+                apply(text(string), to: host.label, prepared: prepared, animated: true); performLayoutPass(host.label)
+                expectedContexts += allow ? 1 : 0
+                #expect(policyCalls == index + 1 && host.label.isAnimating == allow && host.animator.contexts.count == expectedContexts)
+                #expect(allow ? host.animator.contexts.last?.change.hasInsertion == true : host.animator.finishCount == finishBefore + 1)
+                #expect(prepared ? (!allow || !host.label.animationRegion.isNull) : host.label.textLayout is LTXAnimatableTextLayout)
             }
-            addToWindow(label, window)
-
-            // 1. setTextLayout(animated: true) with policy == true starts animating.
-            let step1Text = text("Base message + step 1 via setTextLayout")
-            let step1Layout = TextLabel.Layout(attributedString: step1Text)
-            _ = step1Layout.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
-            allowAnimation = true
-            label.setTextLayout(step1Layout, animated: true)
-            performLayoutPass(label)
-            #expect(policyCalls == 1)
-            #expect(label.isAnimating)
-            #expect(animator.contexts.count == 1)
-            #expect(animator.contexts.last?.change.hasInsertion == true)
-            #expect(label.textLayout is LTXAnimatableTextLayout)
-
-            // 2. setTextLayout(animated: true) with policy == false declines and finishes active animation.
-            let step2Text = text("Base message + step 1 via setTextLayout + step 2 declined")
-            let step2Layout = TextLabel.Layout(attributedString: step2Text)
-            _ = step2Layout.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
-            let finishBeforeStep2 = animator.finishCount
-            allowAnimation = false
-            label.setTextLayout(step2Layout, animated: true)
-            performLayoutPass(label)
-            #expect(policyCalls == 2)
-            #expect(!label.isAnimating)
-            #expect(animator.contexts.count == 1)
-            #expect(animator.finishCount == finishBeforeStep2 + 1)
-            #expect(label.textLayout is LTXAnimatableTextLayout)
-
-            // 3. setPreparedLayout(animated: true) with policy == true starts animating.
-            let step3Text = text("Base message + step 1 via setTextLayout + step 2 declined + step 3 prepared")
-            let step3Prepared = TextLabel.PreparedLayout.prepare(attributedString: step3Text, fittingWidth: 320)
-            allowAnimation = true
-            label.setPreparedLayout(step3Prepared, animated: true)
-            performLayoutPass(label)
-            #expect(policyCalls == 3)
-            #expect(label.isAnimating)
-            #expect(animator.contexts.count == 2)
-            #expect(animator.contexts.last?.change.hasInsertion == true)
-            #expect(!label.animationRegion.isNull)
-
-            // 4. setPreparedLayout(animated: true) with policy == false declines and finishes active animation.
-            let step4Text = text("Completely replaced prepared bubble with policy false")
-            let step4Prepared = TextLabel.PreparedLayout.prepare(attributedString: step4Text, fittingWidth: 320)
-            let finishBeforeStep4 = animator.finishCount
-            allowAnimation = false
-            label.setPreparedLayout(step4Prepared, animated: true)
-            performLayoutPass(label)
-            #expect(policyCalls == 4)
-            #expect(!label.isAnimating)
-            #expect(animator.contexts.count == 2)
-            #expect(animator.finishCount == finishBeforeStep4 + 1)
-
-            // Verify final rendered pixels match a fresh plain TextLabelView.
-            let plain = TextLabelView(attributedText: step4Text)
-            plain.frame = label.frame
-            performLayoutPass(plain)
-            #expect(renderedBytes(label) == renderedBytes(plain))
+            let plain = try makePlainLabel(text(#require(steps.last?.0)), frame: host.label.frame)
+            #expect(renderedBytes(host.label) == renderedBytes(plain))
         }
 
         @Test
         func `non-animating setTextLayout and setPreparedLayout finish active animations without consulting policy`() {
-            let animator = RecordingAnimator()
-            let window = makeWindow()
-            let label = makeLabel("Streaming", animator: animator)
+            let host = makeHostedLabel("Streaming")
             var policyCalls = 0
-            label.animationPolicy = LTXClosureAnimationPolicy { _ in
-                policyCalls += 1
-                return true
+            host.label.animationPolicy = LTXClosureAnimationPolicy { _ in policyCalls += 1; return true }
+
+            let cases = [
+                ("Streaming chunk 1", "Recycled row via setTextLayout", false, false, true),
+                ("Recycled row via setTextLayout + more", "Recycled row via setPreparedLayout", true, true, true),
+                ("Recycled row via setPreparedLayout + streaming", "Recycled row via setPreparedLayout + streaming", true, true, false),
+            ]
+            for (index, (streamed, replacement, prepared, measure, layoutPass)) in cases.enumerated() {
+                let streamedDoc = text(streamed)
+                host.label.attributedText = streamedDoc; performLayoutPass(host.label)
+                #expect(host.label.isAnimating && policyCalls == index + 1)
+
+                let finishBefore = host.animator.finishCount
+                apply(replacement == streamed ? streamedDoc : text(replacement), to: host.label, prepared: prepared, animated: false, measure: measure)
+                if layoutPass {
+                    performLayoutPass(host.label)
+                }
+                #expect(policyCalls == index + 1 && !host.label.isAnimating && host.animator.finishCount == finishBefore + 1)
             }
-            addToWindow(label, window)
-
-            // Start an animation first.
-            label.attributedText = text("Streaming chunk 1")
-            performLayoutPass(label)
-            #expect(label.isAnimating)
-            #expect(policyCalls == 1)
-
-            // setTextLayout(animated: false) interrupts animation and skips policy.
-            let recycledLayout = TextLabel.Layout(attributedString: text("Recycled row via setTextLayout"))
-            let finishBeforeLayout = animator.finishCount
-            label.setTextLayout(recycledLayout, animated: false)
-            performLayoutPass(label)
-            #expect(policyCalls == 1)
-            #expect(!label.isAnimating)
-            #expect(animator.finishCount == finishBeforeLayout + 1)
-
-            // Start another animation, then interrupt via setPreparedLayout(animated: false).
-            label.attributedText = text("Recycled row via setTextLayout + more")
-            performLayoutPass(label)
-            #expect(label.isAnimating)
-            #expect(policyCalls == 2)
-
-            let recycledPrepared = TextLabel.PreparedLayout.prepare(
-                attributedString: text("Recycled row via setPreparedLayout"),
-                fittingWidth: 320,
-            )
-            let finishBeforePrepared = animator.finishCount
-            label.setPreparedLayout(recycledPrepared, animated: false)
-            performLayoutPass(label)
-            #expect(policyCalls == 2)
-            #expect(!label.isAnimating)
-            #expect(animator.finishCount == finishBeforePrepared + 1)
-
-            // Start another animation, then pass equal text with setPreparedLayout(animated: false):
-            // must still finish the active animation immediately without consulting policy.
-            let sameText = text("Recycled row via setPreparedLayout + streaming")
-            label.attributedText = sameText
-            performLayoutPass(label)
-            #expect(label.isAnimating)
-            #expect(policyCalls == 3)
-
-            let samePrepared = TextLabel.PreparedLayout.prepare(attributedString: sameText, fittingWidth: 320)
-            let finishBeforeSame = animator.finishCount
-            label.setPreparedLayout(samePrepared, animated: false)
-            #expect(policyCalls == 3)
-            #expect(!label.isAnimating)
-            #expect(animator.finishCount == finishBeforeSame + 1)
         }
 
         @Test
         func `animatable label with PreparedLayout containing attachment and link releases cleanly`() {
-            weak var weakLabel: LTXAnimatableLabel?
-            weak var weakAnimator: RecordingAnimator?
-            weak var weakPrepared: TextLabel.PreparedLayout?
-            weak var weakAttachment: TextLabel.Attachment?
-            weak var weakAttachmentView: PlatformView?
-            let window = makeWindow()
-
-            autoreleasepool {
-                let animator = RecordingAnimator()
-                let label = makeLabel("Start", animator: animator)
+            expectReleased { window in
+                let animator = RecordingAnimator(), label = makeLabel("Start", animator: animator)
                 label.animationPolicy = LTXClosureAnimationPolicy { _ in true }
                 addToWindow(label, window)
 
-                let attachmentView = PlatformView(frame: CGRect(x: 0, y: 0, width: 20, height: 16))
-                let attachment = TextLabel.Attachment(size: CGSize(width: 20, height: 16), view: attachmentView)
+                let font = PlatformFont.systemFont(ofSize: 16), size = CGSize(width: 20, height: 16)
+                let attachmentView = PlatformView(frame: CGRect(origin: .zero, size: size))
+                let attachment = TextLabel.Attachment(size: size, view: attachmentView)
                 let doc = NSMutableAttributedString(attributedString: text("Start with "))
-                doc.append(NSAttributedString(
-                    string: "link",
-                    attributes: [
-                        .font: PlatformFont.systemFont(ofSize: 16),
-                        .link: URL(string: "https://example.com/anim-mem")!,
-                    ],
-                ))
-                doc.append(NSAttributedString(string: " ", attributes: [.font: PlatformFont.systemFont(ofSize: 16)]))
-                doc.append(attachment.attributedString(attributes: [.font: PlatformFont.systemFont(ofSize: 16)]))
+                doc.append(NSAttributedString(string: "link", attributes: [.font: font, .link: URL(string: "https://example.com/anim-mem")!]))
+                doc.append(NSAttributedString(string: " ", attributes: [.font: font]))
+                doc.append(attachment.attributedString(attributes: [.font: font]))
 
                 let prepared = TextLabel.PreparedLayout.prepare(attributedString: doc, fittingWidth: 320)
-                label.setPreparedLayout(prepared, animated: true)
-                performLayoutPass(label)
+                label.setPreparedLayout(prepared, animated: true); performLayoutPass(label)
                 #expect(label.isAnimating)
-                label.finishAnimations()
-                #expect(!label.isAnimating)
-
-                weakLabel = label
-                weakAnimator = animator
-                weakPrepared = prepared
-                weakAttachment = attachment
-                weakAttachmentView = attachmentView
+                label.finishAnimations(); #expect(!label.isAnimating)
                 label.removeFromSuperview()
+                return [label, animator, prepared, attachment, attachmentView]
             }
-
-            evictCoreTextLastTypesetAttributes()
-            #expect(weakLabel == nil)
-            #expect(weakAnimator == nil)
-            #expect(weakPrepared == nil)
-            #expect(weakAttachment == nil)
-            #expect(weakAttachmentView == nil)
         }
     }
 

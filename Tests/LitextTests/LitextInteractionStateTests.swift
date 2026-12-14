@@ -8,222 +8,92 @@ import CoreText
 import QuartzCore
 import Testing
 
+#if canImport(AppKit) && !targetEnvironment(macCatalyst)
+    import AppKit
+#endif
+
 #if !os(watchOS)
-
     @MainActor
-    private func makeLaidOutLabel(_ text: NSAttributedString) -> TextLabelView {
-        let label = TextLabelView(attributedText: text)
-        label.isSelectable = true
-        label.frame = CGRect(x: 0, y: 0, width: 300, height: 80)
-        #if canImport(UIKit)
-            label.layoutIfNeeded()
-        #elseif canImport(AppKit)
-            label.layout()
-        #endif
-        return label
-    }
-
-    @MainActor
-    private func plain(_ string: String) -> NSAttributedString {
-        NSAttributedString(string: string, attributes: [.font: PlatformFont.systemFont(ofSize: 16)])
-    }
-
-    // MARK: - Content changes reset interaction state
-
-    @MainActor
-    @Test func `new text of the same length clears the selection`() {
-        let label = makeLaidOutLabel(plain("Hello Litext"))
+    @Test(arguments: [("Howdy people", nil as NSRange?), ("Something else entirely, and longer", nil), ("Hello Litext, streaming more text", NSRange(location: 0, length: 5))])
+    func `replacing text keeps selection only when prefix matches`(replacement: String, expected: NSRange?) {
+        let label = makeLaidOutTestLabel(testText("Hello Litext"), size: CGSize(width: 300, height: 80), selectable: true)
         label.selectionRange = NSRange(location: 0, length: 5)
-        #expect(label.selectionRange != nil)
-
-        label.attributedText = plain("Howdy people")
-        #expect(label.selectionRange == nil)
+        label.attributedText = testText(replacement)
+        #expect(label.selectionRange == expected)
     }
 
     @MainActor
-    @Test func `longer unrelated text clears the selection`() {
-        let label = makeLaidOutLabel(plain("Hello Litext"))
-        label.selectionRange = NSRange(location: 0, length: 5)
-
-        label.attributedText = plain("Something else entirely, and longer")
-        #expect(label.selectionRange == nil)
-    }
-
-    @MainActor
-    @Test func `appended text keeps the selection`() {
-        let label = makeLaidOutLabel(plain("Hello Litext"))
-        label.selectionRange = NSRange(location: 0, length: 5)
-
-        label.attributedText = plain("Hello Litext, streaming more text")
-        #expect(label.selectionRange == NSRange(location: 0, length: 5))
-    }
-
-    @MainActor
-    @Test func `swapped attachment in the kept prefix clears the selection`() {
-        let font = PlatformFont.systemFont(ofSize: 16)
-        func text(_ attachment: TextLabel.Attachment, tail: String) -> NSAttributedString {
-            let result = NSMutableAttributedString(string: "A", attributes: [.font: font])
-            result.append(attachment.attributedString(attributes: [.font: font]))
-            result.append(NSAttributedString(string: tail, attributes: [.font: font]))
-            return result
+    @Test func `attachment swap, active highlight reset, multi-click reset, and hit target`() throws {
+        func attText(_ a: TextLabel.Attachment, tail: String) -> NSAttributedString {
+            let r = NSMutableAttributedString(attributedString: testText("A"))
+            r.append(a.attributedString(attributes: [.font: PlatformFont.systemFont(ofSize: 16)])); r.append(testText(tail)); return r
         }
         let first = TextLabel.Attachment(size: CGSize(width: 20, height: 20))
-        let label = makeLaidOutLabel(text(first, tail: " tail"))
+        let label = makeLaidOutTestLabel(attText(first, tail: " tail"), size: CGSize(width: 300, height: 80), selectable: true)
         label.selectionRange = NSRange(location: 0, length: 3)
+        label.attributedText = attText(first, tail: " tail and more"); #expect(label.selectionRange == NSRange(location: 0, length: 3))
+        label.attributedText = attText(TextLabel.Attachment(size: CGSize(width: 20, height: 20)), tail: " tail and more"); #expect(label.selectionRange == nil)
 
-        // The same attachment with more text streamed on keeps the selection.
-        label.attributedText = text(first, tail: " tail and more")
-        #expect(label.selectionRange == NSRange(location: 0, length: 3))
+        let hl = makeLaidOutTestLabel(testLinkedText("Open ", link: "link"), size: CGSize(width: 300, height: 80), selectable: true)
+        let region = try #require(hl.highlightRegions.first { $0.kind == .link })
+        hl.addActiveHighlightRegion(region); hl.interactionState.clickCount = 2; hl.interactionState.lastClickTime = 42
+        #expect(hl.activeHighlightRegion != nil)
+        hl.attributedText = testText("Some new text of greater length")
+        #expect(hl.activeHighlightRegion == nil && region.associatedObject == nil && hl.interactionState.clickCount == 1 && hl.interactionState.lastClickTime == 0)
 
-        // Another attachment behind the same U+FFFC is different content.
-        let second = TextLabel.Attachment(size: CGSize(width: 20, height: 20))
-        label.attributedText = text(second, tail: " tail and more")
-        #expect(label.selectionRange == nil)
-    }
-
-    @MainActor
-    @Test func `new text clears the active highlight`() throws {
-        let url = try #require(URL(string: "https://example.com"))
-        let text = NSMutableAttributedString(attributedString: plain("Open "))
-        text.append(NSAttributedString(
-            string: "link",
-            attributes: [.font: PlatformFont.systemFont(ofSize: 16), .link: url],
-        ))
-        let label = makeLaidOutLabel(text)
-        let region = try #require(label.highlightRegions.first { $0.kind == .link })
-        label.addActiveHighlightRegion(region)
-        #expect(label.activeHighlightRegion != nil)
-
-        label.attributedText = plain("Some new text of greater length")
-        #expect(label.activeHighlightRegion == nil)
-        #expect(region.associatedObject == nil)
-    }
-
-    @MainActor
-    @Test func `new text resets the multi click sequence`() {
-        let label = makeLaidOutLabel(plain("Hello Litext"))
-        label.interactionState.clickCount = 2
-        label.interactionState.lastClickTime = 42
-
-        label.attributedText = plain("Howdy people")
-        #expect(label.interactionState.clickCount == 1)
-        #expect(label.interactionState.lastClickTime == 0)
-    }
-
-    // MARK: - Hit testing
-
-    @MainActor
-    @Test func `hit target distinguishes text from pass through`() {
-        let label = makeLaidOutLabel(plain("Hello Litext"))
         let inside = CGPoint(x: 10, y: 10)
-        #expect(label.hitTarget(at: inside) == .interactiveText)
-        #expect(label.hitTarget(at: CGPoint(x: -5, y: 10)) == .outside)
+        #expect(hl.hitTarget(at: inside) == .interactiveText && hl.hitTarget(at: CGPoint(x: -5, y: 10)) == .outside)
+        hl.isSelectable = false; #expect(hl.hitTarget(at: inside) == .passThrough)
+    }
 
-        label.isSelectable = false
-        #expect(label.hitTarget(at: inside) == .passThrough)
+    @MainActor
+    struct `Secondary click pass-through` {
+        private let label = makeLaidOutTestLabel(testText("Hello world\n\nlast line"), size: CGSize(width: 300, height: 120), selectable: true)
+
+        @Test func `secondary click stays on visible letters and selection, passes through whitespace and gaps`() throws {
+            let letter = try #require(characterCenter(at: 1, in: label)), space = try #require(characterCenter(at: 5, in: label))
+            let pastEnd = try CGPoint(x: 290, y: #require(characterCenter(at: 10, in: label)).y)
+            let top = try #require(characterCenter(at: 0, in: label)), bottom = try #require(characterCenter(at: 13, in: label))
+            let blankLine = CGPoint(x: top.x, y: (top.y + bottom.y) / 2)
+            #expect(!label.secondaryClickPassesThrough(at: letter) && label.visibleCharacterIndexAtPoint(letter) == 1 && label.characterIndexAtPoint(pastEnd) != nil)
+            #expect([space, pastEnd, blankLine].allSatisfy(label.secondaryClickPassesThrough(at:)))
+            label.selectionRange = NSRange(location: 0, length: 5)
+            #expect(!label.secondaryClickPassesThrough(at: space) && !label.secondaryClickPassesThrough(at: pastEnd))
+        }
     }
 
     #if canImport(AppKit) && !targetEnvironment(macCatalyst)
         @MainActor
-        @Test func `non selectable label lets clicks through on app kit`() {
+        @Test func `AppKit pass-through hitTest and text change before mouseUp`() throws {
             let container = NSView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
-            let label = makeLaidOutLabel(plain("Hello Litext"))
-            label.frame.origin = CGPoint(x: 20, y: 20)
-            container.addSubview(label)
-            let point = CGPoint(x: 30, y: 30)
+            let hitLabel = makeLaidOutTestLabel(testText("Hello Litext"), size: CGSize(width: 300, height: 80), selectable: true)
+            hitLabel.frame.origin = CGPoint(x: 20, y: 20); container.addSubview(hitLabel)
+            #expect(hitLabel.hitTest(CGPoint(x: 30, y: 30)) === hitLabel)
+            hitLabel.isSelectable = false; #expect(hitLabel.hitTest(CGPoint(x: 30, y: 30)) == nil)
 
-            #expect(label.hitTest(point) === label)
-            label.isSelectable = false
-            #expect(label.hitTest(point) == nil)
-        }
-
-        @MainActor
-        private final class TapRecorder: TextLabelViewDelegate {
-            var tappedLinks: [URL] = []
-
-            func textLabelView(
-                _: TextLabelView,
-                didTapHighlightRegion region: TextLabel.HighlightRegion,
-                at _: CGPoint,
-            ) {
-                if let url = region.linkURL {
-                    tappedLinks.append(url)
-                }
-            }
-        }
-
-        @MainActor
-        @Test func `releasing after the text changed does not tap the new link`() throws {
-            func linked(_ link: String, _ url: String) throws -> NSAttributedString {
-                let font = PlatformFont.systemFont(ofSize: 16)
-                let text = NSMutableAttributedString(string: "Lead ", attributes: [.font: font])
-                try text.append(NSAttributedString(
-                    string: link,
-                    attributes: [.font: font, .link: #require(URL(string: url))],
-                ))
-                text.append(NSAttributedString(string: " tail", attributes: [.font: font]))
-                return text
-            }
-            let window = NSWindow(
-                contentRect: CGRect(x: 0, y: 0, width: 400, height: 200),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false,
-            )
-            let label = try TextLabelView(attributedText: linked("first", "https://pressed.example"))
-            label.frame = CGRect(x: 0, y: 0, width: 400, height: 200)
-            window.contentView?.addSubview(label)
-            label.layoutSubtreeIfNeeded()
-            let recorder = TapRecorder()
-            label.delegate = recorder
-
-            let run = try #require(label.layoutRuns(matching: .link).first)
-            let runRect = label.textLayout.viewRect(fromLayoutRect: run.rect)
-            let point = label.convert(CGPoint(x: runRect.midX, y: runRect.midY), to: nil)
-            func click(_ type: NSEvent.EventType) throws -> NSEvent {
-                try #require(NSEvent.mouseEvent(
-                    with: type,
-                    location: point,
-                    modifierFlags: [],
-                    timestamp: 0,
-                    windowNumber: window.windowNumber,
-                    context: nil,
-                    eventNumber: 0,
-                    clickCount: 1,
-                    pressure: 1,
-                ))
-            }
-
-            try label.mouseDown(with: click(.leftMouseDown))
-            label.attributedText = try linked("other", "https://never-pressed.example")
-            label.layoutSubtreeIfNeeded()
-            try label.mouseUp(with: click(.leftMouseUp))
-            #expect(recorder.tappedLinks.isEmpty)
-            #expect(!label.isInteractionInProgress)
-
-            // The next click on the new link taps it.
-            try label.mouseDown(with: click(.leftMouseDown))
-            try label.mouseUp(with: click(.leftMouseUp))
-            #expect(recorder.tappedLinks == [URL(string: "https://never-pressed.example")])
+            let window = makeTestWindow(size: CGSize(width: 400, height: 200))
+            let label = TextLabelView(attributedText: testLinkedText("Lead ", link: "first", url: "https://pressed.example", suffix: " tail"))
+            label.frame = CGRect(x: 0, y: 0, width: 400, height: 200); hostInWindow(label, in: window); label.layoutSubtreeIfNeeded()
+            let recorder = TapRecorderDelegate(); label.delegate = recorder
+            let rect = try label.viewRect(fromLayoutRect: #require(label.layoutRuns(matching: .link).first).rect), pt = CGPoint(x: rect.midX, y: rect.midY)
+            try label.mouseDown(with: mouseEvent(.leftMouseDown, at: pt, in: label, window: window))
+            label.attributedText = testLinkedText("Lead ", link: "other", url: "https://never-pressed.example", suffix: " tail"); label.layoutSubtreeIfNeeded()
+            try label.mouseUp(with: mouseEvent(.leftMouseUp, at: pt, in: label, window: window))
+            #expect(recorder.tappedRegions.isEmpty && !label.isInteractionInProgress)
+            try label.mouseDown(with: mouseEvent(.leftMouseDown, at: pt, in: label, window: window))
+            try label.mouseUp(with: mouseEvent(.leftMouseUp, at: pt, in: label, window: window))
+            #expect(recorder.tappedRegions.compactMap(\.linkURL) == [URL(string: "https://never-pressed.example")])
         }
     #endif
 
     #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS)
         @MainActor
         @Test func `forwarded touch end does not end A handle drag`() {
-            let label = makeLaidOutLabel(plain("Hello Litext"))
-            label.selectionRange = NSRange(location: 0, length: 5)
-            label.selectionHandleDidBeginDrag(.end)
-            #expect(label.isInteractionInProgress)
-
-            label.touchesCancelled([], with: nil)
-            #expect(label.isInteractionInProgress)
-            label.touchesEnded([], with: nil)
-            #expect(label.isInteractionInProgress)
-
-            label.selectionHandleDidEndDrag(.end)
-            #expect(!label.isInteractionInProgress)
+            let label = makeLaidOutTestLabel(testText("Hello Litext"), size: CGSize(width: 300, height: 80), selectable: true)
+            label.selectionRange = NSRange(location: 0, length: 5); label.selectionHandleDidBeginDrag(.end); #expect(label.isInteractionInProgress)
+            label.touchesCancelled([], with: nil); #expect(label.isInteractionInProgress)
+            label.touchesEnded([], with: nil); #expect(label.isInteractionInProgress)
+            label.selectionHandleDidEndDrag(.end); #expect(!label.isInteractionInProgress)
         }
     #endif
-
-#endif // !os(watchOS)
+#endif

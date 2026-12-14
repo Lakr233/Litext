@@ -9,131 +9,83 @@
     import Testing
     import UIKit
 
-    /// The input proxy that lends a selectable label the system text menu from iOS 16
-    /// and Mac Catalyst 16.
     @MainActor
     @Suite(.serialized)
     struct `System text menu` {
-        private let label: TextLabelView
-
-        init() {
-            label = TextLabelView(attributedText: NSAttributedString(
-                string: "Hello brave new world",
-                attributes: [.font: UIFont.systemFont(ofSize: 16)],
-            ))
-            label.frame = CGRect(x: 0, y: 0, width: 300, height: 80)
-            label.isSelectable = true
-            label.layoutIfNeeded()
-        }
+        private let label = makeLaidOutTestLabel(testText("Hello brave new world"), size: CGSize(width: 300, height: 80), selectable: true)
 
         @available(iOS 16.0, macCatalyst 16.0, *)
         private var proxy: TextLabelInputProxy {
             get throws { try #require(label.inputProxy) }
         }
 
-        @Test func `a selectable label carries the proxy under its other subviews`() throws {
+        @Test func `proxy attachment, edit command validation, and copy behavior`() throws {
             guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
             let proxy = try proxy
-            #expect(label.subviews.first === proxy)
-            #expect(proxy.frame == label.bounds)
-            #expect(proxy.isAccessibilityElement == false)
+            #expect(label.subviews.first === proxy && proxy.frame == label.bounds && !proxy.isAccessibilityElement)
             #if targetEnvironment(macCatalyst)
                 #expect(proxy.isUserInteractionEnabled)
             #else
-                // Touches keep reaching the label directly.
                 #expect(!proxy.isUserInteractionEnabled)
             #endif
 
+            let copy = #selector(UIResponderStandardEditActions.copy(_:))
+            let selectAll = #selector(UIResponderStandardEditActions.selectAll(_:))
+            #expect(!proxy.canPerformAction(copy, withSender: nil) && proxy.canPerformAction(selectAll, withSender: nil))
+
+            label.selectionRange = NSRange(location: 6, length: 5)
+            #expect(proxy.canPerformAction(copy, withSender: nil) && proxy.canPerformAction(selectAll, withSender: nil))
+            for action in [#selector(UIResponderStandardEditActions.cut(_:)), #selector(UIResponderStandardEditActions.paste(_:)), #selector(UIResponderStandardEditActions.delete(_:))] {
+                #expect(!proxy.canPerformAction(action, withSender: nil))
+            }
+            proxy.copy(nil)
+            #expect(label.selectionRange == NSRange(location: 6, length: 5))
+
+            label.selectAll()
+            #expect(!proxy.canPerformAction(selectAll, withSender: nil))
+
             label.isSelectable = false
-            #expect(label.inputProxy == nil)
-            #expect(proxy.superview == nil)
+            #expect(label.inputProxy == nil && proxy.superview == nil)
             label.isSelectable = true
             #expect(label.inputProxy != nil)
         }
 
-        @Test func `a selectable label makes its proxy only when something needs it`() throws {
+        @Test func `deferred proxy and context menu interactions install lazily on demand`() throws {
             guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
-            #expect(label.existingInputProxy == nil)
-            #expect(!label.subviews.contains { $0 is TextLabelInputProxy })
+            #expect(label.existingInputProxy == nil && !label.subviews.contains { $0 is TextLabelInputProxy })
+            #expect(label.hitTest(CGPoint(x: 400, y: 10), with: nil) == nil && label.existingInputProxy == nil)
 
-            // A point outside the label is someone else's.
-            #expect(label.hitTest(CGPoint(x: 400, y: 10), with: nil) == nil)
-            #expect(label.existingInputProxy == nil)
-
-            // UIKit hit-tests before it delivers a touch or moves the pointer.
             let hit = label.hitTest(CGPoint(x: 10, y: 10), with: nil)
-            let proxy = try #require(label.existingInputProxy)
-            #expect(label.subviews.first === proxy)
+            let created = try #require(label.existingInputProxy)
+            #expect(label.subviews.first === created)
             #if targetEnvironment(macCatalyst)
-                #expect(hit === proxy)
+                #expect(hit === created)
             #else
                 #expect(hit === label)
             #endif
-        }
 
-        @Test func `a label that is not selectable makes no proxy when it is hit`() {
-            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
-            label.isSelectable = false
-            _ = label.hitTest(CGPoint(x: 10, y: 10), with: nil)
-            #expect(label.existingInputProxy == nil)
-        }
+            let unselectable = makeLaidOutTestLabel(testText("Not selectable"), size: CGSize(width: 300, height: 80), selectable: false)
+            _ = unselectable.hitTest(CGPoint(x: 10, y: 10), with: nil)
+            #expect(unselectable.existingInputProxy == nil)
 
-        @Test func `taking first responder for a selection makes the proxy`() {
-            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
-            #expect(label.existingInputProxy == nil)
-            label.becomeSelectionFirstResponder()
-            #expect(label.existingInputProxy != nil)
-        }
+            let responderLabel = makeLaidOutTestLabel(testText("First responder"), size: CGSize(width: 300, height: 80), selectable: true)
+            #expect(responderLabel.existingInputProxy == nil)
+            responderLabel.becomeSelectionFirstResponder()
+            #expect(responderLabel.existingInputProxy != nil)
 
-        #if targetEnvironment(macCatalyst)
-            @Test func `the context menu interaction is installed at the first hit test`() {
+            #if targetEnvironment(macCatalyst)
+                let menuLabel = makeLaidOutTestLabel(testText("Context menu"), size: CGSize(width: 300, height: 80), selectable: true)
                 func interactions() -> Int {
-                    label.interactions.count(where: { $0 is UIContextMenuInteraction })
+                    menuLabel.interactions.count { $0 is UIContextMenuInteraction }
                 }
                 #expect(interactions() == 0)
-                _ = label.hitTest(CGPoint(x: 400, y: 10), with: nil)
-                #expect(interactions() == 0)
-                _ = label.hitTest(CGPoint(x: 10, y: 10), with: nil)
-                #expect(interactions() == 1)
-                _ = label.hitTest(CGPoint(x: 12, y: 10), with: nil)
-                #expect(interactions() == 1)
-            }
-        #endif
-
-        @Test func `editing commands are off and copy follows the selection`() throws {
-            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
-            let proxy = try proxy
-            let copy = #selector(UIResponderStandardEditActions.copy(_:))
-            let selectAll = #selector(UIResponderStandardEditActions.selectAll(_:))
-            #expect(!proxy.canPerformAction(copy, withSender: nil))
-            #expect(proxy.canPerformAction(selectAll, withSender: nil))
-
-            label.selectionRange = NSRange(location: 0, length: 5)
-            #expect(proxy.canPerformAction(copy, withSender: nil))
-            #expect(proxy.canPerformAction(selectAll, withSender: nil))
-            for action in [
-                #selector(UIResponderStandardEditActions.cut(_:)),
-                #selector(UIResponderStandardEditActions.paste(_:)),
-                #selector(UIResponderStandardEditActions.delete(_:)),
-            ] {
-                #expect(!proxy.canPerformAction(action, withSender: nil))
-            }
-
-            label.selectAll()
-            #expect(!proxy.canPerformAction(selectAll, withSender: nil))
+                _ = menuLabel.hitTest(CGPoint(x: 400, y: 10), with: nil); #expect(interactions() == 0)
+                _ = menuLabel.hitTest(CGPoint(x: 10, y: 10), with: nil); #expect(interactions() == 1)
+                _ = menuLabel.hitTest(CGPoint(x: 12, y: 10), with: nil); #expect(interactions() == 1)
+            #endif
         }
 
-        @Test func `copy keeps the selection`() throws {
-            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
-            let proxy = try proxy
-            label.selectionRange = NSRange(location: 6, length: 5)
-            // Reading the general pasteboard back would wait on the paste permission
-            // prompt, so only the selection is checked here.
-            proxy.copy(nil)
-            #expect(label.selectionRange == NSRange(location: 6, length: 5))
-        }
-
-        @Test func `the menu drops editing commands from the suggested actions`() throws {
+        @Test func `menu filtering and delegate replacement`() throws {
             guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
             label.selectionRange = NSRange(location: 0, length: 5)
             let suggested: [UIMenuElement] = [
@@ -142,28 +94,16 @@
                     UICommand(title: "Copy", action: #selector(UIResponderStandardEditActions.copy(_:))),
                     UICommand(title: "Paste", action: #selector(UIResponderStandardEditActions.paste(_:))),
                 ]),
-                UIMenu(options: .displayInline, children: [
-                    UICommand(title: "Delete", action: #selector(UIResponderStandardEditActions.delete(_:))),
-                ]),
+                UIMenu(options: .displayInline, children: [UICommand(title: "Delete", action: #selector(UIResponderStandardEditActions.delete(_:)))]),
                 UIAction(title: "Other") { _ in },
             ]
             let menu = try #require(label.selectionMenu(suggestedActions: suggested))
-            #expect(menu.children.count == 2)
-            let edit = try #require(menu.children.first as? UIMenu)
-            #expect(edit.children.map(\.title) == ["Copy"])
-            #expect(menu.children.last?.title == "Other")
-        }
+            #expect(menu.children.count == 2 && (menu.children.first as? UIMenu)?.children.map(\.title) == ["Copy"] && menu.children.last?.title == "Other")
 
-        @Test func `the delegate can replace the menu`() {
-            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
             final class Delegate: TextLabelViewDelegate {
                 var selection: NSRange?
                 var suggestedTitles: [String] = []
-                func textLabelView(
-                    _: TextLabelView,
-                    editMenuForSelection selection: NSRange,
-                    suggestedActions: [UIMenuElement],
-                ) -> UIMenu? {
+                func textLabelView(_: TextLabelView, editMenuForSelection selection: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
                     self.selection = selection
                     suggestedTitles = suggestedActions.map(\.title)
                     return UIMenu(title: "Custom", children: suggestedActions)
@@ -172,48 +112,34 @@
             let delegate = Delegate()
             label.delegate = delegate
             label.selectionRange = NSRange(location: 6, length: 5)
-            let menu = label.selectionMenu(suggestedActions: [
+            let custom = label.selectionMenu(suggestedActions: [
                 UICommand(title: "Paste", action: #selector(UIResponderStandardEditActions.paste(_:))),
                 UICommand(title: "Copy", action: #selector(UIResponderStandardEditActions.copy(_:))),
             ])
-            #expect(menu?.title == "Custom")
-            #expect(delegate.selection == NSRange(location: 6, length: 5))
-            #expect(delegate.suggestedTitles == ["Copy"])
+            #expect(custom?.title == "Custom" && delegate.selection == NSRange(location: 6, length: 5) && delegate.suggestedTitles == ["Copy"])
         }
 
-        @Test func `the text input reports the label's text and geometry`() throws {
+        @Test func `text input reports text, geometry, and ignores parked zero-length caret`() throws {
             guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
             let proxy = try proxy
             let range = NSRange(location: 6, length: 5)
             label.selectionRange = range
             let selected = try #require(proxy.selectedTextRange)
-            #expect(proxy.text(in: selected) == "brave")
-            #expect(proxy.offset(from: proxy.beginningOfDocument, to: proxy.endOfDocument) == 21)
+            #expect(proxy.text(in: selected) == "brave" && proxy.offset(from: proxy.beginningOfDocument, to: proxy.endOfDocument) == 21)
 
             let expected = label.viewRect(fromLayoutRect: label.textLayout.rects(for: range)[0])
-            #expect(proxy.firstRect(for: selected) == expected)
             let rects = proxy.selectionRects(for: selected)
-            #expect(rects.count == 1)
-            #expect(rects.first?.containsStart == true)
-            #expect(rects.first?.containsEnd == true)
+            #expect(proxy.firstRect(for: selected) == expected && rects.count == 1 && rects.first?.containsStart == true && rects.first?.containsEnd == true)
 
             let middle = CGPoint(x: expected.midX, y: expected.midY)
             let position = try #require(proxy.closestPosition(to: middle) as? TextLabelTextPosition)
-            #expect((range.location ... NSMaxRange(range)).contains(position.index))
             let character = try #require(proxy.characterRange(at: middle) as? TextLabelTextRange)
-            #expect(character.range.length == 1)
-            #expect(NSLocationInRange(character.range.location, range))
+            #expect((range.location ... NSMaxRange(range)).contains(position.index))
+            #expect(character.range.length == 1 && NSLocationInRange(character.range.location, range))
+            #expect(!proxy.caretRect(for: proxy.endOfDocument).isNull && proxy.position(from: proxy.endOfDocument, offset: 1) == nil)
 
-            #expect(!proxy.caretRect(for: proxy.endOfDocument).isNull)
-            #expect(proxy.position(from: proxy.endOfDocument, offset: 1) == nil)
-        }
-
-        @Test func `a caret the system parks does not clear the selection`() throws {
-            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
-            let proxy = try proxy
-            label.selectionRange = NSRange(location: 6, length: 5)
             proxy.selectedTextRange = TextLabelTextRange(NSRange(location: 0, length: 0))
-            #expect(label.selectionRange == NSRange(location: 6, length: 5))
+            #expect(label.selectionRange == range)
             proxy.selectedTextRange = TextLabelTextRange(NSRange(location: 0, length: 5))
             #expect(label.selectionRange == NSRange(location: 0, length: 5))
         }

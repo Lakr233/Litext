@@ -4,6 +4,7 @@
 //
 
 import CoreText
+import Foundation
 @testable import Litext
 import QuartzCore
 import Testing
@@ -13,198 +14,103 @@ import Testing
 #endif
 
 @MainActor
-@Test func `invalid ranges do not produce rects`() {
-    let layout = TextLabel.Layout(attributedString: NSAttributedString(string: "Hello Litext"))
-    layout.containerSize = CGSize(width: 200, height: 60)
+private func framesetterSuggestedSize(_ text: NSAttributedString, constraint: CGSize) -> CGSize {
+    CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterCreateWithAttributedString(text), CFRange(), nil, constraint, nil)
+}
 
-    #expect(layout.rects(for: NSRange(location: NSNotFound, length: 1)).isEmpty)
-    #expect(layout.rects(for: NSRange(location: -1, length: 1)).isEmpty)
-    #expect(layout.rects(for: NSRange(location: 0, length: 0)).isEmpty)
-    #expect(layout.rects(for: NSRange(location: 500, length: 5)).isEmpty)
+@MainActor
+private func makeFittedLayout(_ text: NSAttributedString, width: CGFloat, updateHighlights: Bool = false) -> TextLabel.Layout {
+    let layout = TextLabel.Layout(attributedString: text)
+    layout.containerSize = CGSize(width: width, height: ceil(layout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height))
+    if updateHighlights {
+        layout.updateHighlightRegions()
+    }
+    return layout
+}
+
+@MainActor
+@Test func `invalid ranges do not produce rects`() {
+    let layout = makeTestLayout(NSAttributedString(string: "Hello Litext"), width: 200, height: 60)
+    #expect([NSRange(location: NSNotFound, length: 1), NSRange(location: -1, length: 1), NSRange(location: 0, length: 0), NSRange(location: 500, length: 5)].allSatisfy { layout.rects(for: $0).isEmpty })
 }
 
 #if !os(watchOS)
     #if canImport(AppKit) && !targetEnvironment(macCatalyst)
         @MainActor
-        @Test func `selection key equivalent requires text label first responder`() throws {
-            let window = NSWindow(
-                contentRect: CGRect(x: 0, y: 0, width: 320, height: 160),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false,
-            )
+        @Test func `selection key equivalent requires first responder and attachment drag does not select`() throws {
+            let window = makeTestWindow(size: CGSize(width: 320, height: 160))
             let label = TextLabelView(attributedText: NSAttributedString(string: "Selectable text"))
-            label.isSelectable = true
-            label.frame = CGRect(x: 0, y: 40, width: 200, height: 40)
+            label.isSelectable = true; label.frame = CGRect(x: 0, y: 40, width: 200, height: 40)
             let input = NSTextField(frame: CGRect(x: 0, y: 0, width: 200, height: 24))
-            window.contentView?.addSubview(label)
-            window.contentView?.addSubview(input)
+            hostInWindow(label, in: window); hostInWindow(input, in: window)
 
-            let commandA = try #require(NSEvent.keyEvent(
-                with: .keyDown,
-                location: .zero,
-                modifierFlags: .command,
-                timestamp: 0,
-                windowNumber: window.windowNumber,
-                context: nil,
-                characters: "a",
-                charactersIgnoringModifiers: "a",
-                isARepeat: false,
-                keyCode: 0,
-            ))
-
-            #expect(window.makeFirstResponder(input))
-            #expect(!label.performKeyEquivalent(with: commandA))
-            #expect(label.selectionRange == nil)
-
+            let cmdA = try keyEvent(characters: "a", modifierFlags: .command, window: window)
+            #expect(window.makeFirstResponder(input) && !label.performKeyEquivalent(with: cmdA) && label.selectionRange == nil)
             label.clearSelection()
-            #expect(window.makeFirstResponder(label))
-            #expect(label.performKeyEquivalent(with: commandA))
-            #expect(label.selectionRange == NSRange(location: 0, length: label.attributedText.length))
-        }
+            #expect(window.makeFirstResponder(label) && label.performKeyEquivalent(with: cmdA) && label.selectionRange == NSRange(location: 0, length: label.attributedText.length))
 
-        @MainActor
-        @Test func `mouse drag that began over attachment view does not select text`() throws {
-            let window = NSWindow(
-                contentRect: CGRect(x: 0, y: 0, width: 320, height: 160),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false,
-            )
-            let attachment = TextLabel.Attachment(
-                size: CGSize(width: 30, height: 20),
-                view: NSView(),
-            )
-            let text = NSMutableAttributedString(attributedString: attachment.attributedString())
-            text.append(NSAttributedString(
-                string: " selectable text after the attachment",
-                attributes: [.font: PlatformFont.systemFont(ofSize: 16)],
-            ))
-            let label = TextLabelView(attributedText: text)
-            label.isSelectable = true
-            label.frame = CGRect(x: 0, y: 40, width: 300, height: 40)
-            window.contentView?.addSubview(label)
-            label.needsLayout = true
-            label.layout()
+            let att = TextLabel.Attachment(size: CGSize(width: 30, height: 20), view: NSView())
+            let text = NSMutableAttributedString(attributedString: att.attributedString())
+            text.append(testText(" selectable text after the attachment"))
+            let attLabel = TextLabelView(attributedText: text)
+            attLabel.isSelectable = true; attLabel.frame = CGRect(x: 0, y: 40, width: 300, height: 40)
+            hostInWindow(attLabel, in: window); performLayoutPass(attLabel)
 
-            let attachmentView = try #require(attachment.view)
-            #expect(attachmentView.superview === label)
-            let start = label.convert(
-                CGPoint(x: attachmentView.frame.midX, y: attachmentView.frame.midY),
-                to: nil,
-            )
-            let end = label.convert(CGPoint(x: label.bounds.maxX - 4, y: attachmentView.frame.midY), to: nil)
-
-            func mouseEvent(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
-                try #require(NSEvent.mouseEvent(
-                    with: type,
-                    location: point,
-                    modifierFlags: [],
-                    timestamp: 0,
-                    windowNumber: window.windowNumber,
-                    context: nil,
-                    eventNumber: 0,
-                    clickCount: 1,
-                    pressure: 1,
-                ))
-            }
-
-            try label.mouseDown(with: mouseEvent(.leftMouseDown, at: start))
-            #expect(label.interactionState.isForwardingToSuper)
-            try label.mouseDragged(with: mouseEvent(.leftMouseDragged, at: end))
-            try label.mouseUp(with: mouseEvent(.leftMouseUp, at: end))
-
-            #expect(label.selectionRange == nil)
-            #expect(!label.interactionState.isForwardingToSuper)
-            #expect(!label.isInteractionInProgress)
+            let attView = try #require(att.view)
+            #expect(attView.superview === attLabel)
+            let start = CGPoint(x: attView.frame.midX, y: attView.frame.midY), end = CGPoint(x: attLabel.bounds.maxX - 4, y: attView.frame.midY)
+            try attLabel.mouseDown(with: mouseEvent(.leftMouseDown, at: start, in: attLabel, window: window))
+            #expect(attLabel.interactionState.isForwardingToSuper)
+            try attLabel.mouseDragged(with: mouseEvent(.leftMouseDragged, at: end, in: attLabel, window: window))
+            try attLabel.mouseUp(with: mouseEvent(.leftMouseUp, at: end, in: attLabel, window: window))
+            #expect(attLabel.selectionRange == nil && !attLabel.interactionState.isForwardingToSuper && !attLabel.isInteractionInProgress)
         }
     #endif
 
     @MainActor
-    @Test func `public selection range is sanitized`() {
+    @Test func `selection sanitization, stale layer clear, highlight priority, layout runs, and link highlight style`() throws {
         let label = TextLabelView(attributedText: NSAttributedString(string: "Hello"))
+        label.selectionRange = NSRange(location: 1, length: 100); #expect(label.selectionRange == NSRange(location: 1, length: 4))
+        label.selectionRange = NSRange(location: NSNotFound, length: 1); #expect(label.selectionRange == nil)
+        label.selectionRange = NSRange(location: 0, length: 0); #expect(label.selectionRange == nil)
+        label.selectionLayer = CAShapeLayer(); label.clearSelection(); #expect(label.selectionLayer == nil)
 
-        label.selectionRange = NSRange(location: 1, length: 100)
-        #expect(label.selectionRange == NSRange(location: 1, length: 4))
-
-        label.selectionRange = NSRange(location: NSNotFound, length: 1)
-        #expect(label.selectionRange == nil)
-
-        label.selectionRange = NSRange(location: 0, length: 0)
-        #expect(label.selectionRange == nil)
-    }
-
-    @MainActor
-    @Test func `clear selection removes stale selection layer even when range is nil`() {
-        let label = TextLabelView(attributedText: NSAttributedString(string: "Hello"))
-        label.selectionLayer = CAShapeLayer()
-
-        label.clearSelection()
-
-        #expect(label.selectionLayer == nil)
-    }
-
-    @MainActor
-    @Test func `highlight region for tap prioritizes linked attachments`() throws {
+        // Highlight region for tap prioritizes linked attachments.
         let url = try #require(URL(string: "https://example.com/attachment"))
-        let text = NSMutableAttributedString(string: "Start ")
-        text.append(NSAttributedString(
-            string: "link",
-            attributes: [
-                .font: PlatformFont.systemFont(ofSize: 16),
-                .link: url,
-            ],
-        ))
-        text.append(NSAttributedString(string: " "))
+        let text = NSMutableAttributedString(attributedString: testLinkedText("Start ", link: "link", url: url.absoluteString, suffix: " "))
+        text.append(TextLabel.Attachment(size: CGSize(width: 30, height: 20)).attributedString(attributes: [.font: PlatformFont.systemFont(ofSize: 16), .link: url]))
+        let tapLabel = TextLabelView(attributedText: text)
+        tapLabel.frame = CGRect(x: 0, y: 0, width: 180, height: 40)
+        tapLabel.textLayout = makeTestLayout(text, width: 180, height: 40, updateHighlights: true)
+        let attRegion = try #require(tapLabel.highlightRegions.first { $0.kind == .attachment })
+        let tapRect = try tapLabel.convertRectFromTextLayout(#require(attRegion.rects.first), insetForInteraction: true)
+        let tapPt = CGPoint(x: tapRect.midX, y: tapRect.midY)
+        #expect(try tapLabel.linkRegion(at: tapPt)?.kind == .link && ObjectIdentifier(#require(tapLabel.highlightRegionForTap(at: tapPt))) == ObjectIdentifier(attRegion))
 
-        let attachment = TextLabel.Attachment()
-        attachment.size = CGSize(width: 30, height: 20)
-        text.append(attachment.attributedString(attributes: [
-            .font: PlatformFont.systemFont(ofSize: 16),
-            .link: url,
-        ]))
-
-        let label = TextLabelView(attributedText: text)
-        label.frame = CGRect(x: 0, y: 0, width: 180, height: 40)
-        let layout = TextLabel.Layout(attributedString: text)
-        layout.containerSize = label.bounds.size
-        layout.updateHighlightRegions()
-        label.textLayout = layout
-
-        let attachmentRegion = try #require(label.highlightRegions.first { $0.kind == .attachment })
-        let rect = try #require(attachmentRegion.rects.first)
-        let tapRect = label.convertRectFromTextLayout(rect, insetForInteraction: true)
-        let tapPoint = CGPoint(x: tapRect.midX, y: tapRect.midY)
-
-        #expect(label.linkRegion(at: tapPoint)?.kind == .link)
-        let tappedRegion = try #require(label.highlightRegionForTap(at: tapPoint))
-        #expect(ObjectIdentifier(tappedRegion) == ObjectIdentifier(attachmentRegion))
-    }
-
-    @MainActor
-    @Test func `text label view exposes layout runs after layout`() throws {
+        // View exposes layout runs after layout.
         let marker = NSAttributedString.Key("TextLabelViewLayoutRunProbe")
-        let attachment = TextLabel.Attachment()
-        attachment.size = CGSize(width: 40, height: 24)
-        let text = attachment.attributedString(attributes: [
-            .font: PlatformFont.systemFont(ofSize: 16),
-            marker: "embedded",
-        ])
-        let label = TextLabelView(attributedText: text)
-        label.frame = CGRect(x: 0, y: 0, width: 120, height: 40)
+        let runLabel = makeLaidOutTestLabel(TextLabel.Attachment(size: CGSize(width: 40, height: 24)).attributedString(attributes: [.font: PlatformFont.systemFont(ofSize: 16), marker: "embedded"]), size: CGSize(width: 120, height: 40))
+        let run = try #require(runLabel.layoutRuns(matching: marker).first)
+        #expect(run.attributes[marker] as? String == "embedded" && abs(run.rect.width - 40) < 0.001 && abs(run.rect.height - 24) < 0.001)
 
-        #if canImport(UIKit)
-            label.setNeedsLayout()
-            label.layoutIfNeeded()
-        #elseif canImport(AppKit)
-            label.needsLayout = true
-            label.layout()
-        #endif
-
-        let run = try #require(label.layoutRuns(matching: marker).first)
-        #expect(run.attributes[marker] as? String == "embedded")
-        #expect(abs(run.rect.width - attachment.size.width) < 0.001)
-        #expect(abs(run.rect.height - attachment.size.height) < 0.001)
+        // Pressed link highlight color and corner radius.
+        let linkText = NSMutableAttributedString(string: "Tap here", attributes: [.font: PlatformFont.systemFont(ofSize: 16), .foregroundColor: PlatformColor.red])
+        try linkText.addAttribute(.link, value: #require(URL(string: "https://example.com")), range: NSRange(location: 4, length: 4))
+        let hlLabel = makeLaidOutTestLabel(linkText, size: CGSize(width: 200, height: 40))
+        let region = try #require(hlLabel.highlightRegions.first { $0.kind == .link })
+        func pressedLayer() throws -> CAShapeLayer {
+            hlLabel.addActiveHighlightRegion(region); defer { hlLabel.deactivateHighlightRegion() }
+            return try #require(region.associatedObject as? CAShapeLayer)
+        }
+        func cornerFilled() throws -> Bool {
+            let path = try #require(try pressedLayer().path), r = path.boundingBox
+            return path.contains(CGPoint(x: r.minX + 0.5, y: r.minY + 0.5))
+        }
+        #expect(try pressedLayer().fillColor == PlatformColor.red.withAlphaComponent(0.1).cgColor)
+        hlLabel.linkHighlightColor = .blue
+        #expect(try pressedLayer().fillColor == PlatformColor.blue.cgColor && !cornerFilled())
+        hlLabel.linkHighlightCornerRadius = 0
+        #expect(try cornerFilled())
     }
 #endif
 
@@ -212,385 +118,174 @@ import Testing
 @Test func `highlight regions separate multi style links and linked attachments`() throws {
     let url = try #require(URL(string: "https://example.com/linked"))
     let text = NSMutableAttributedString(string: "Start ")
-    text.append(NSAttributedString(
-        string: "multi ",
-        attributes: [
-            .link: url,
-            .foregroundColor: PlatformColor.systemBlue,
-        ],
-    ))
-    text.append(NSAttributedString(
-        string: "style",
-        attributes: [
-            .link: url,
-            .foregroundColor: PlatformColor.systemPurple,
-        ],
-    ))
+    text.append(NSAttributedString(string: "multi ", attributes: [.link: url, .foregroundColor: PlatformColor.systemBlue]))
+    text.append(NSAttributedString(string: "style", attributes: [.link: url, .foregroundColor: PlatformColor.systemPurple]))
     text.append(NSAttributedString(string: " "))
-
-    let attachment = TextLabel.Attachment()
-    attachment.size = CGSize(width: 30, height: 20)
-    text.append(attachment.attributedString(attributes: [
-        .link: url,
-    ]))
-
-    let layout = TextLabel.Layout(attributedString: text)
-    layout.containerSize = CGSize(width: 240, height: 80)
-    layout.updateHighlightRegions()
-
-    let linkRegions = layout.highlightRegions.filter { $0.kind == .link }
-    let attachmentRegions = layout.highlightRegions.filter { $0.kind == .attachment }
-
-    #expect(linkRegions.count == 2)
-    #expect(attachmentRegions.count == 1)
-    #expect(linkRegions.contains { $0.stringRange == NSRange(location: 6, length: 11) })
-    #expect(attachmentRegions.first?.rects.isEmpty == false)
+    text.append(TextLabel.Attachment(size: CGSize(width: 30, height: 20)).attributedString(attributes: [.link: url]))
+    let layout = makeTestLayout(text, width: 240, height: 80, updateHighlights: true)
+    let links = layout.highlightRegions.filter { $0.kind == .link }, atts = layout.highlightRegions.filter { $0.kind == .attachment }
+    #expect(links.count == 2 && atts.count == 1 && links.contains { $0.stringRange == NSRange(location: 6, length: 11) } && atts.first?.rects.isEmpty == false)
 }
 
 @MainActor
-@Test func `attachment run delegate uses retained metrics after original attachment drops`() throws {
-    var attachment: TextLabel.Attachment? = TextLabel.Attachment()
-    attachment?.size = CGSize(width: 24, height: 16)
-    let cachedDelegate = try #require(attachment?.runDelegate) as AnyObject
-    let repeatedDelegate = try #require(attachment?.runDelegate) as AnyObject
-    #expect(ObjectIdentifier(cachedDelegate) == ObjectIdentifier(repeatedDelegate))
-
+@Test func `attachment run delegate metrics, caching, lifetime, and marked run geometry`() throws {
+    var attachment: TextLabel.Attachment? = TextLabel.Attachment(size: CGSize(width: 24, height: 16))
+    #expect(try ObjectIdentifier(#require(attachment?.runDelegate) as AnyObject) == ObjectIdentifier(#require(attachment?.runDelegate) as AnyObject))
     var string: NSMutableAttributedString? = NSMutableAttributedString(string: TextLabel.Attachment.replacementText)
     var delegate: CTRunDelegate? = try #require(attachment?.runDelegate)
-    let range = NSRange(location: 0, length: string?.length ?? 0)
-    try string?.addAttribute(
-        kCTRunDelegateAttributeName as NSAttributedString.Key,
-        value: #require(delegate),
-        range: range,
-    )
-
-    weak let weakAttachment = attachment
-    attachment = nil
-    #expect(weakAttachment == nil)
+    try string?.addAttribute(kCTRunDelegateAttributeName as NSAttributedString.Key, value: #require(delegate), range: NSRange(location: 0, length: string?.length ?? 0))
+    weak let weakAtt = attachment; attachment = nil
+    #expect(weakAtt == nil)
     var line: CTLine? = try CTLineCreateWithAttributedString(#require(string))
-    let width = try CTLineGetTypographicBounds(#require(line), nil, nil, nil)
-    #expect(width == 24)
+    #expect(try CTLineGetTypographicBounds(#require(line), nil, nil, nil) == 24)
+    line = nil; string = nil; delegate = nil; #expect(weakAtt == nil)
 
-    line = nil
-    string = nil
-    delegate = nil
-    #expect(weakAttachment == nil)
-}
-
-@MainActor
-@Test func `attachment deallocates after its attributed string drops`() {
-    weak var weakAttachment: TextLabel.Attachment?
-    weak var weakView: PlatformView?
-    autoreleasepool {
-        let view = PlatformView()
-        let attachment = TextLabel.Attachment(size: CGSize(width: 24, height: 16), view: view)
-        weakAttachment = attachment
-        weakView = view
-        // Reading the run delegate used to retain the attachment forever.
-        _ = attachment.attributedString()
+    let boxes = autoreleasepool { () -> (WeakBox<TextLabel.Attachment>, WeakBox<PlatformView>) in
+        let v = PlatformView(), a = TextLabel.Attachment(size: CGSize(width: 24, height: 16), view: v)
+        _ = a.attributedString()
+        return (WeakBox(a), WeakBox(v))
     }
-    #expect(weakAttachment == nil)
-    #expect(weakView == nil)
+    #expect(boxes.0.value == nil && boxes.1.value == nil)
+
+    let dynamic = TextLabel.Attachment(), ds = dynamic.attributedString()
+    dynamic.size = CGSize(width: 40, height: 10)
+    #expect(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(ds), nil, nil, nil) == 40)
+
+    let marker = NSAttributedString.Key("LayoutRunProbe"), font = PlatformFont.systemFont(ofSize: 16)
+    let marked = NSMutableAttributedString(attributedString: testText("Before\n", font: font)), start = marked.length
+    marked.append(TextLabel.Attachment(size: CGSize(width: 64, height: 28)).attributedString(attributes: [.font: font, marker: "context"]))
+    marked.append(testText("\nAfter", font: font))
+    let runs = makeFittedLayout(marked, width: 200).layoutRuns(matching: marker), run = try #require(runs.first)
+    #expect(runs.count == 1 && run.lineIndex == 1 && run.attributes[marker] as? String == "context" && run.stringRange == NSRange(location: start, length: 1))
+    #expect(abs(run.rect.width - 64) < 0.001 && abs(run.rect.height - 28) < 0.001 && run.lineRect.minY <= run.rect.minY + 0.001 && run.rect.maxY <= run.lineRect.maxY + 0.001)
 }
 
 @MainActor
-@Test func `attachment run delegate reads size at layout time`() {
-    let attachment = TextLabel.Attachment()
-    let string = attachment.attributedString()
-    attachment.size = CGSize(width: 40, height: 10)
-    let line = CTLineCreateWithAttributedString(string)
-    #expect(CTLineGetTypographicBounds(line, nil, nil, nil) == 40)
-}
-
-@MainActor
-@Test func `drawing invokes line drawing action for every line`() throws {
-    let width: CGFloat = 260
-    let lineCount = 12
-    let attributedText = lineDrawingProbeText(lineCount: lineCount)
-    let layout = TextLabel.Layout(attributedString: attributedText)
-    let suggestedSize = layout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-    layout.containerSize = CGSize(width: width, height: suggestedSize.height)
-
-    lineDrawingProbeInvocationCount = 0
-    let context = try #require(makeBitmapContext(size: layout.containerSize))
-    layout.draw(in: context)
-
-    // Probe lines wrap at this width; each laid-out line runs the action once.
-    #expect(layout.visibleLineCount(in: nil) >= lineCount)
-    #expect(lineDrawingProbeInvocationCount == layout.visibleLineCount(in: nil))
-}
-
-@MainActor
-@Test func `layout runs expose marked attachment geometry`() throws {
-    let marker = NSAttributedString.Key("LayoutRunProbe")
-    let font = PlatformFont.systemFont(ofSize: 16)
-    let attachment = TextLabel.Attachment()
-    attachment.size = CGSize(width: 64, height: 28)
-
-    let text = NSMutableAttributedString(
-        string: "Before\n",
-        attributes: [.font: font],
-    )
-    let attachmentStart = text.length
-    text.append(attachment.attributedString(attributes: [
-        .font: font,
-        marker: "context",
-    ]))
-    text.append(NSAttributedString(
-        string: "\nAfter",
-        attributes: [.font: font],
-    ))
-
-    let layout = TextLabel.Layout(attributedString: text)
-    let suggestedSize = layout.sizeThatFits(CGSize(width: 200, height: CGFloat.greatestFiniteMagnitude))
-    layout.containerSize = CGSize(width: 200, height: ceil(suggestedSize.height))
-
-    let runs = layout.layoutRuns(matching: marker)
-    let run = try #require(runs.first)
-
-    #expect(runs.count == 1)
-    #expect(run.lineIndex == 1)
-    #expect(run.attributes[marker] as? String == "context")
-    #expect(run.stringRange == NSRange(location: attachmentStart, length: 1))
-    #expect(abs(run.rect.width - attachment.size.width) < 0.001)
-    #expect(abs(run.rect.height - attachment.size.height) < 0.001)
-    #expect(run.lineRect.minY <= run.rect.minY + 0.001)
-    #expect(run.rect.maxY <= run.lineRect.maxY + 0.001)
-}
-
-@MainActor
-@Test func `natural size fast path matches framesetter for non wrapping widths`() {
-    let layout = TextLabel.Layout(attributedString: NSAttributedString(
-        string: "Short line",
-        attributes: [.font: PlatformFont.systemFont(ofSize: 16)],
-    ))
-    let unconstrained = CGSize(
-        width: CGFloat.greatestFiniteMagnitude,
-        height: CGFloat.greatestFiniteMagnitude,
-    )
-
-    let naturalSize = layout.sizeThatFits(unconstrained)
-
-    // A fresh layout answers a wide-enough constraint identically to the fast path.
-    let reference = TextLabel.Layout(attributedString: NSAttributedString(
-        string: "Short line",
-        attributes: [.font: PlatformFont.systemFont(ofSize: 16)],
-    ))
-    let wideConstraint = CGSize(width: naturalSize.width + 100, height: .greatestFiniteMagnitude)
-    #expect(layout.sizeThatFits(wideConstraint) == reference.sizeThatFits(wideConstraint))
-
-    // A narrower constraint must fall back to the framesetter and wrap.
-    let narrowConstraint = CGSize(width: naturalSize.width / 2, height: .greatestFiniteMagnitude)
-    let wrapped = layout.sizeThatFits(narrowConstraint)
-    #expect(wrapped.height > naturalSize.height)
-}
-
-@MainActor
-@Test func `drawing with visible rect skips offscreen line drawing actions`() throws {
-    let width: CGFloat = 260
-    let lineCount = 12
-    let attributedText = lineDrawingProbeText(lineCount: lineCount)
-    let layout = TextLabel.Layout(attributedString: attributedText)
-    let suggestedSize = layout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-    layout.containerSize = CGSize(width: width, height: suggestedSize.height)
-
-    #expect(layout.visibleLineCount(in: nil) >= lineCount)
-
-    let lineHeight = suggestedSize.height / CGFloat(layout.visibleLineCount(in: nil))
-    let visibleRect = CGRect(x: 0, y: 0, width: width, height: lineHeight * 2)
-
-    lineDrawingProbeInvocationCount = 0
-    let context = try #require(makeBitmapContext(size: layout.containerSize))
-    layout.draw(in: context, visibleRect: visibleRect)
-
-    #expect(layout.visibleLineCount(in: visibleRect) < layout.visibleLineCount(in: nil))
-    #expect(lineDrawingProbeInvocationCount == layout.visibleLineCount(in: visibleRect))
-}
-
-@MainActor
-@Test func `size that fits matches framesetter suggestion for left aligned text`() {
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.lineSpacing = 5
-    let text = NSMutableAttributedString(
-        string: "Litext measures multi-line content through a real CoreText frame instead of a second framesetter pass.\nSecond paragraph keeps wrapping.",
-        attributes: [
-            .font: PlatformFont.systemFont(ofSize: 16),
-            .paragraphStyle: paragraph,
-        ],
-    )
-
-    let framesetter = CTFramesetterCreateWithAttributedString(text)
-    for constraint in [
-        CGSize(width: 220, height: CGFloat.greatestFiniteMagnitude),
-        CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
-        CGSize(width: 220, height: 40),
-        // The framesetter treats non-positive dimensions as unconstrained.
-        CGSize.zero,
-        CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude),
-        CGSize(width: 220, height: 0),
-    ] {
-        let layout = TextLabel.Layout(attributedString: text)
-        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-            framesetter,
-            CFRange(location: 0, length: 0),
-            nil,
-            constraint,
-            nil,
-        )
-        let measured = layout.sizeThatFits(constraint)
-        #expect(abs(measured.width - suggested.width) < 0.001)
-        #expect(abs(measured.height - suggested.height) < 0.001)
-    }
-}
-
-@MainActor
-@Test func `size that fits keeps framesetter suggestion for centered text`() {
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.alignment = .center
-    let text = NSAttributedString(
-        string: "Centered short\nand a much longer centered line here",
-        attributes: [
-            .font: PlatformFont.systemFont(ofSize: 14),
-            .paragraphStyle: paragraph,
-        ],
-    )
-
-    let layout = TextLabel.Layout(attributedString: text)
-    let measured = layout.sizeThatFits(CGSize(
-        width: CGFloat.greatestFiniteMagnitude,
-        height: CGFloat.greatestFiniteMagnitude,
-    ))
-
-    let framesetter = CTFramesetterCreateWithAttributedString(text)
-    let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-        framesetter,
-        CFRange(location: 0, length: 0),
-        nil,
-        CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
-        nil,
-    )
-    #expect(measured == suggested)
-}
-
-@MainActor
-@Test func `adopted measurement frame matches freshly generated layout`() {
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.lineSpacing = 3
+@Test func `line drawing actions run per visible line and once across run splits`() {
+    var count = 0
+    let action = TextLabel.LineDrawingAction { _, _, _ in count += 1 }
     let text = NSMutableAttributedString()
-    for index in 0 ..< 40 {
-        text.append(NSAttributedString(
-            string: "Adoption check line \(index) wraps once the width narrows sufficiently.\n",
-            attributes: [
-                .font: PlatformFont.systemFont(ofSize: 16),
-                .paragraphStyle: paragraph,
-            ],
-        ))
+    (0 ..< 12).forEach { text.append(NSAttributedString(string: "Probe line \($0) keeps layout stable while drawing is clipped.\n", attributes: [.font: PlatformFont.systemFont(ofSize: 16), .litextLineDrawingAction: action])) }
+    let layout = makeFittedLayout(text, width: 260), total = layout.visibleLineCount(in: nil)
+    #expect(total >= 12)
+    let ctx = makeBitmapContext(width: 260, height: max(1, Int(layout.containerSize.height.rounded(.up))), alphaInfo: .premultipliedLast)
+    layout.draw(in: ctx); #expect(count == total)
+
+    let visible = CGRect(x: 0, y: 0, width: 260, height: (layout.containerSize.height / CGFloat(total)) * 2)
+    count = 0; layout.draw(in: ctx, visibleRect: visible)
+    #expect(layout.visibleLineCount(in: visible) < total && count == layout.visibleLineCount(in: visible))
+
+    let split = NSMutableAttributedString()
+    for i in 0 ..< 6 {
+        split.append(NSAttributedString(string: "Line \(i) ", attributes: [.font: PlatformFont.systemFont(ofSize: 16), .litextLineDrawingAction: action]))
+        split.append(NSAttributedString(string: "bold", attributes: [.font: PlatformFont.boldSystemFont(ofSize: 16), .litextLineDrawingAction: action]))
+        split.append(NSAttributedString(string: " link\n", attributes: [.font: PlatformFont.systemFont(ofSize: 16), .link: "https://example.com/\(i)", .litextLineDrawingAction: action]))
+    }
+    let splitLayout = makeFittedLayout(split, width: 400)
+    count = 0; splitLayout.draw(in: makeBitmapContext(width: 400, height: max(1, Int(splitLayout.containerSize.height.rounded(.up))), alphaInfo: .premultipliedLast))
+    #expect(splitLayout.visibleLineCount(in: nil) == 6 && count == 6)
+}
+
+@MainActor
+@Test func `measurement matches framesetter and adopted frame matches fresh layout`() {
+    let short = testText("Short line"), layout = TextLabel.Layout(attributedString: short)
+    let unc = CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+    let nat = layout.sizeThatFits(unc), wide = CGSize(width: nat.width + 100, height: .greatestFiniteMagnitude)
+    #expect(layout.sizeThatFits(wide) == TextLabel.Layout(attributedString: short).sizeThatFits(wide))
+    #expect(layout.sizeThatFits(CGSize(width: nat.width / 2, height: .greatestFiniteMagnitude)).height > nat.height)
+
+    let spaced = NSMutableParagraphStyle(); spaced.lineSpacing = 5
+    let leftText = testText("Litext measures multi-line content through a real CoreText frame instead of a second framesetter pass.\nSecond paragraph keeps wrapping.", style: spaced)
+    for c in [CGSize(width: 220, height: CGFloat.greatestFiniteMagnitude), unc, CGSize(width: 220, height: 40), .zero, CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude), CGSize(width: 220, height: 0)] {
+        let m = TextLabel.Layout(attributedString: leftText).sizeThatFits(c), s = framesetterSuggestedSize(leftText, constraint: c)
+        #expect(abs(m.width - s.width) < 0.001 && abs(m.height - s.height) < 0.001)
     }
 
-    let width: CGFloat = 240
+    let centered = NSMutableParagraphStyle(); centered.alignment = .center
+    let centeredText = testText("Centered short\nand a much longer centered line here", size: 14, style: centered)
+    #expect(TextLabel.Layout(attributedString: centeredText).sizeThatFits(unc) == framesetterSuggestedSize(centeredText, constraint: unc))
 
-    // Measured first, so the container assignment can adopt the measurement frame.
-    let adopted = TextLabel.Layout(attributedString: text)
-    let suggested = adopted.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-    adopted.containerSize = CGSize(width: width, height: suggested.height.rounded(.up))
+    let tail = NSMutableParagraphStyle(); tail.tailIndent = -40
+    let tailText = testText("A single line with a tail indent", size: 14, style: tail), tailLayout = TextLabel.Layout(attributedString: tailText)
+    let tailNat = tailLayout.sizeThatFits(unc), tailC = CGSize(width: tailNat.width - 20, height: .greatestFiniteMagnitude), tailM = tailLayout.sizeThatFits(tailC)
+    #expect(abs(tailM.height - framesetterSuggestedSize(tailText, constraint: tailC).height) < 0.001 && tailM.height > tailNat.height)
 
-    // Never measured, so the container assignment runs a full framesetter pass.
-    let fresh = TextLabel.Layout(attributedString: text)
-    fresh.containerSize = CGSize(width: width, height: suggested.height.rounded(.up))
-
+    let adoptStyle = NSMutableParagraphStyle(); adoptStyle.lineSpacing = 3
+    let adoptText = testText((0 ..< 40).map { "Adoption check line \($0) wraps once the width narrows sufficiently.\n" }.joined(), style: adoptStyle)
+    let adopted = makeFittedLayout(adoptText, width: 240), fresh = makeTestLayout(adoptText, width: 240, height: adopted.containerSize.height)
     #expect(adopted.visibleLineCount(in: nil) == fresh.visibleLineCount(in: nil))
-
-    for range in [
-        NSRange(location: 0, length: 12),
-        NSRange(location: text.length / 2, length: 30),
-        NSRange(location: text.length - 20, length: 20),
-    ] {
-        let adoptedRects = adopted.rects(for: range)
-        let freshRects = fresh.rects(for: range)
-        #expect(adoptedRects.count == freshRects.count)
-        for (lhs, rhs) in zip(adoptedRects, freshRects) {
-            #expect(abs(lhs.origin.x - rhs.origin.x) < 0.001)
-            #expect(abs(lhs.origin.y - rhs.origin.y) < 0.001)
-            #expect(abs(lhs.width - rhs.width) < 0.001)
-            #expect(abs(lhs.height - rhs.height) < 0.001)
-        }
+    for range in [NSRange(location: 0, length: 12), NSRange(location: adoptText.length / 2, length: 30), NSRange(location: adoptText.length - 20, length: 20)] {
+        let a = adopted.rects(for: range), b = fresh.rects(for: range)
+        #expect(a.count == b.count && zip(a, b).allSatisfy { $0.isApproximatelyEqual(to: $1, tolerance: 0.001) })
     }
 }
 
 @MainActor
-private var lineDrawingProbeInvocationCount = 0
+@Test func `leading placement, mutable snapshot, hit testing, bidi, links, carets, and ranges`() throws {
+    let font = leadingFont(size: 16), leading = CTFontGetLeading(font)
+    try #require(leading > 0)
+    let marker = NSAttributedString.Key("LineBoxProbe")
+    let leadLayout = makeFittedLayout(NSAttributedString(string: "First line\nSecond line", attributes: [.font: font, marker: true]), width: 400)
+    let l1 = try #require(leadLayout.layoutRuns(matching: marker).first { $0.lineIndex == 0 }).lineRect
+    let l2 = try #require(leadLayout.layoutRuns(matching: marker).first { $0.lineIndex == 1 }).lineRect
+    let sel = try #require(leadLayout.rects(for: NSRange(location: 0, length: 5)).first)
+    let last = try #require(leadLayout.rects(for: NSRange(location: 11, length: 6)).first)
+    let gap = CGPoint(x: l1.minX + 1, y: l1.minY - leading / 2)
+    #expect(abs(sel.maxY - l1.maxY) < 0.001 && abs(sel.minY - (l1.minY - leading)) < 0.001 && sel.minY >= l2.maxY - 0.001)
+    #expect(leadLayout.textIndex(at: gap) == 0 && leadLayout.nearestTextIndex(at: gap) == 0)
+    #expect(last.minY >= -0.001 && leadLayout.viewRect(fromLayoutRect: last).maxY <= leadLayout.containerSize.height + 0.001 && abs(sel.minY - last.maxY) < 0.001)
 
-@MainActor
-private func lineDrawingProbeText(lineCount: Int) -> NSAttributedString {
-    let action = TextLabel.LineDrawingAction { _, _, _ in
-        lineDrawingProbeInvocationCount += 1
+    let mut = NSMutableAttributedString(attributedString: testText("Visit https://example.com today"))
+    mut.addAttribute(.link, value: "https://example.com", range: NSRange(location: 6, length: 19))
+    let snap = TextLabel.Layout(attributedString: mut)
+    mut.deleteCharacters(in: NSRange(location: 0, length: mut.length))
+    snap.containerSize = CGSize(width: 300, height: 60); snap.updateHighlightRegions()
+    #expect(snap.attributedString.length == 31 && snap.highlightRegions.first?.stringRange == NSRange(location: 6, length: 19))
+
+    let ciKey = NSAttributedString.Key("CIProbe")
+    let lineText = NSAttributedString(string: "Hello world\nSecond", attributes: [.font: PlatformFont.systemFont(ofSize: 16), ciKey: true])
+    let lineLayout = makeFittedLayout(lineText, width: 400)
+    let fl = try #require(lineLayout.layoutRuns(matching: ciKey).first { $0.lineIndex == 0 }).lineRect
+    let ll = try #require(lineLayout.layoutRuns(matching: ciKey).first { $0.lineIndex == 1 }).lineRect
+    let lastLetter = try #require(lineLayout.rects(for: NSRange(location: 10, length: 1)).first)
+    #expect(lineLayout.characterIndex(at: CGPoint(x: 390, y: fl.midY)) == 11)
+    #expect(lineLayout.characterIndex(at: CGPoint(x: lastLetter.minX + lastLetter.width * 0.8, y: fl.midY)) == 10)
+    #expect(lineLayout.nearestTextIndex(at: CGPoint(x: 390, y: ll.midY)) == lineText.length && lineLayout.characterIndex(at: CGPoint(x: 390, y: ll.midY)) == lineText.length - 1)
+
+    let bidi = makeFittedLayout(testText("abc שלום עולם def"), width: 400)
+    let w1 = bidi.rects(for: NSRange(location: 4, length: 4)), w2 = bidi.rects(for: NSRange(location: 9, length: 4))
+    #expect(!w1.isEmpty && !w2.isEmpty && w1.allSatisfy { a in w2.allSatisfy { a.intersection($0).width < 0.5 } })
+    #expect(try #require(w1.map(\.minX).min()) >= #require(w2.map(\.maxX).max()) - 0.5)
+
+    let emoji = makeFittedLayout(testText("שלום 😀 abc"), width: 400)
+    #expect(!emoji.rects(for: NSRange(location: 6, length: 1)).isEmpty && emoji.rects(for: NSRange(location: 6, length: 1)) == emoji.rects(for: NSRange(location: 5, length: 1)))
+    #expect(!makeFittedLayout(testText("x لا y"), width: 400).rects(for: NSRange(location: 3, length: 1)).isEmpty)
+
+    let hitText = testText("abc שלום def"), hitLayout = makeFittedLayout(hitText, width: 400)
+    for i in 0 ..< hitText.length {
+        let r = try #require(hitLayout.rects(for: NSRange(location: i, length: 1)).first)
+        #expect([0.2, 0.8].allSatisfy { hitLayout.characterIndex(at: CGPoint(x: r.minX + r.width * $0, y: r.midY)) == i })
     }
-    let text = NSMutableAttributedString()
-    for index in 0 ..< lineCount {
-        text.append(NSAttributedString(
-            string: "Probe line \(index) keeps layout stable while drawing is clipped.\n",
-            attributes: [
-                .font: PlatformFont.systemFont(ofSize: 16),
-                .litextLineDrawingAction: action,
-            ],
-        ))
-    }
-    return text
-}
 
-#if !os(watchOS)
-    @MainActor
-    @Test func `the pressed link highlight uses the label's color and corner radius`() throws {
-        let url = try #require(URL(string: "https://example.com"))
-        let text = NSMutableAttributedString(string: "Tap here", attributes: [
-            .font: PlatformFont.systemFont(ofSize: 16),
-            .foregroundColor: PlatformColor.red,
-        ])
-        text.addAttribute(.link, value: url, range: NSRange(location: 4, length: 4))
-        let label = TextLabelView(attributedText: text)
-        label.frame = CGRect(x: 0, y: 0, width: 200, height: 40)
-        #if canImport(UIKit)
-            label.layoutIfNeeded()
-        #elseif canImport(AppKit)
-            label.layoutSubtreeIfNeeded()
-        #endif
-        let region = try #require(label.highlightRegions.first { $0.kind == .link })
+    let lt = NSMutableAttributedString(attributedString: testText("ace gy"))
+    lt.addAttribute(.link, value: "https://example.com/a", range: NSRange(location: 0, length: 3))
+    lt.addAttribute(.link, value: "https://example.com/b", range: NSRange(location: 4, length: 2))
+    let regs = makeFittedLayout(lt, width: 400, updateHighlights: true).highlightRegions.sorted { $0.stringRange.location < $1.stringRange.location }
+    let ace = try #require(regs.first?.rects.first), gy = try #require(regs.last?.rects.first)
+    #expect(regs.count == 2 && abs(ace.minY - gy.minY) < 0.001 && abs(ace.height - gy.height) < 0.001)
 
-        func pressedLayer() throws -> CAShapeLayer {
-            label.addActiveHighlightRegion(region)
-            defer { label.deactivateHighlightRegion() }
-            return try #require(region.associatedObject as? CAShapeLayer)
-        }
+    let cl = makeFittedLayout(testText("Hello world"), width: 400)
+    let g = try #require(cl.rects(for: NSRange(location: 4, length: 1)).first)
+    let lead = try #require(cl.caretRect(at: 4, onLineOf: 4)), trail = try #require(cl.caretRect(at: 5, onLineOf: 4))
+    #expect(lead.width == 0 && abs(lead.minX - g.minX) < 0.001 && abs(lead.height - g.height) < 0.001 && abs(trail.minX - g.maxX) < 0.001)
 
-        // By default the link's own color at 10% opacity.
-        #expect(try pressedLayer().fillColor == PlatformColor.red.withAlphaComponent(0.1).cgColor)
-
-        label.linkHighlightColor = .blue
-        #expect(try pressedLayer().fillColor == PlatformColor.blue.cgColor)
-
-        func cornerIsFilled() throws -> Bool {
-            // A rounded corner leaves the rect's very corner out; a square one fills it.
-            let path = try #require(try pressedLayer().path)
-            let rect = path.boundingBox
-            return path.contains(CGPoint(x: rect.minX + 0.5, y: rect.minY + 0.5))
-        }
-        #expect(try !cornerIsFilled())
-        label.linkHighlightCornerRadius = 0
-        #expect(try cornerIsFilled())
-    }
-#endif
-
-private func makeBitmapContext(size: CGSize) -> CGContext? {
-    let width = max(1, Int(size.width.rounded(.up)))
-    let height = max(1, Int(size.height.rounded(.up)))
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    return CGContext(
-        data: nil,
-        width: width,
-        height: height,
-        bitsPerComponent: 8,
-        bytesPerRow: 0,
-        space: colorSpace,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
-    )
+    let lineCases: [(NSString, Int, NSRange)] = [
+        ("abc\r\ndef", 0, NSRange(location: 0, length: 3)), ("abc\r\ndef", 6, NSRange(location: 5, length: 3)),
+        ("one\u{2029}two\rthree", 0, NSRange(location: 0, length: 3)), ("one\u{2029}two\rthree", 5, NSRange(location: 4, length: 3)),
+        ("one\u{2029}two\rthree", 9, NSRange(location: 8, length: 5)), ("first\nsecond", 5, NSRange(location: 0, length: 5)),
+    ]
+    #expect(lineCases.allSatisfy { $0.0.rangeOfLine(at: $0.1) == $0.2 })
+    let wt = "Hello, world!\nsecond line" as NSString
+    #expect([(0, NSRange(location: 0, length: 5)), (4, NSRange(location: 0, length: 5)), (9, NSRange(location: 7, length: 5)), (21, NSRange(location: 21, length: 4))].allSatisfy { wt.rangeOfWord(at: $0.0) == $0.1 })
+    #expect([5, 6, 12, 13, 20].allSatisfy { wt.rangeOfWord(at: $0).location == NSNotFound })
 }

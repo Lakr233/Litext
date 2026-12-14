@@ -2,9 +2,8 @@
 //  Created by Litext Team.
 //  Copyright (c) 2026 Litext Team. All rights reserved.
 //
-//  An animatable label narrows what it draws to the context's clip. A tile's clip is
-//  the tile, and a line just outside it can still leave ink in it, so the label has to
-//  reach past the clip by as much as a tile draws past its edges.
+//  An animatable label narrows drawing to the context's clip; each tile clips to its own
+//  bounds, so the label must reach past the clip by as much as a tile draws past its edges.
 //
 
 #if canImport(UIKit) && !targetEnvironment(macCatalyst) && !os(tvOS) && !os(watchOS)
@@ -18,12 +17,10 @@
     @MainActor
     @Suite("Tiled drawing of an animatable label", .serialized)
     struct LTXTiledDrawingTests {
-        /// Draws well past the line's own box, above and below it.
         private final class OverflowingRenderer: TextLabel.LineRenderer {
             override func drawBackground(of line: CTLine, at index: Int, in context: CGContext, layout _: TextLabel.Layout) {
                 guard index.isMultiple(of: 2) else { return }
-                let origin = context.textPosition
-                let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                let origin = context.textPosition, width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
                 context.setFillColor(UIColor.systemTeal.withAlphaComponent(0.35).cgColor)
                 context.fill(CGRect(x: origin.x, y: origin.y - 40, width: width / 2, height: 90))
             }
@@ -33,121 +30,73 @@
         private static var windows: [UIWindow] = []
 
         private static func string(paragraphs: Int) -> NSAttributedString {
-            let result = NSMutableAttributedString()
-            for index in 0 ..< paragraphs {
+            (0 ..< paragraphs).reduce(into: NSMutableAttributedString()) { result, index in
                 let font: UIFont = index.isMultiple(of: 3) ? .boldSystemFont(ofSize: 19) : .systemFont(ofSize: 15)
-                let words = "Paragraph \(index) of a long reply, with gÿpq descenders and 中文, wrapping onto another line. \n"
-                result.append(NSAttributedString(string: words, attributes: [.font: font, .foregroundColor: UIColor.label]))
+                let line = "Paragraph \(index) of a long reply, with gÿpq descenders and 中文, wrapping onto another line. \n"
+                result.append(NSAttributedString(string: line, attributes: [.font: font, .foregroundColor: UIColor.label]))
             }
-            return result
         }
 
-        /// A label of `text` in a window as tall as the label, so every tile exists.
-        private static func makeLabel(_ text: NSAttributedString, tiled: Bool) -> LTXAnimatableLabel {
-            let label = LTXAnimatableLabel(frame: .zero)
-            label.clock = { 100 }
-            label.reducedMotionOverride = false
-            label.animator = LTXFadeInAnimator()
-            label.lineRenderer = OverflowingRenderer()
-            label.tiledDrawing = tiled ? .init(threshold: 300) : nil
+        private static func apply(_ text: NSAttributedString, to label: LTXAnimatableLabel) {
             label.attributedText = text
             let height = label.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
             label.frame = CGRect(x: 0, y: 0, width: width, height: height)
-            let window = UIWindow(frame: label.frame)
-            window.isHidden = false
-            // Views can outlive a window released at the end of a test.
-            windows.append(window)
-            window.addSubview(label)
-            window.layoutIfNeeded()
-            label.layoutIfNeeded()
-            return label
+            label.window?.frame = label.frame; label.window?.layoutIfNeeded(); label.layoutIfNeeded()
         }
 
-        private static func bitmap(size: CGSize, _ draw: (CGContext) -> Void) throws -> Data {
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 2
-            format.opaque = false
-            let image = UIGraphicsImageRenderer(size: size, format: format).image { draw($0.cgContext) }
-            return try #require(image.cgImage?.dataProvider?.data as Data?)
+        private static func tiledLabel(_ text: NSAttributedString, tiled: Bool) -> LTXAnimatableLabel {
+            let label = makeLabel(nil, animator: LTXFadeInAnimator(), size: .zero)
+            label.lineRenderer = OverflowingRenderer(); label.tiledDrawing = tiled ? .init(threshold: 300) : nil
+            apply(text, to: label)
+            let window = UIWindow(frame: label.frame)
+            window.isHidden = false; windows.append(window); window.addSubview(label)
+            window.layoutIfNeeded(); label.layoutIfNeeded()
+            return label
         }
 
         private static func tiles(of label: TextLabelView) -> [TextLabelTileLayer] {
             (label.layer.sublayers ?? []).compactMap { $0 as? TextLabelTileLayer }.sorted { $0.index < $1.index }
         }
 
-        /// What the label's tiles show, put together.
-        private static func tiledBitmap(_ label: TextLabelView) throws -> Data {
-            try bitmap(size: label.bounds.size) { context in
-                for tile in tiles(of: label) {
-                    tile.contentsScale = 2
-                    tile.setNeedsDisplay()
-                    context.saveGState()
-                    context.translateBy(x: tile.frame.minX, y: tile.frame.minY)
-                    context.clip(to: tile.bounds)
-                    tile.render(in: context)
-                    context.restoreGState()
-                }
-            }
+        private static func bitmap(size: CGSize, _ draw: (CGContext) -> Void) throws -> Data {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 2; format.opaque = false
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { draw($0.cgContext) }
+            return try #require(image.cgImage?.dataProvider?.data as Data?)
         }
 
-        /// What one backing store holds: the label's own drawing, without the layers
-        /// it puts over it.
-        private static func wholeBitmap(_ label: LTXAnimatableLabel) throws -> Data {
-            label.contentScaleFactor = 2
-            label.setNeedsDisplay()
-            let over = (label.layer.sublayers ?? []).filter { !$0.isHidden }
-            for layer in over {
-                layer.isHidden = true
-            }
-            defer {
-                for layer in over {
-                    layer.isHidden = false
+        private static func render(_ label: LTXAnimatableLabel, tiled: Bool) throws -> Data {
+            if tiled {
+                return try bitmap(size: label.bounds.size) { ctx in
+                    for tile in tiles(of: label) {
+                        tile.contentsScale = 2; tile.setNeedsDisplay()
+                        ctx.saveGState(); ctx.translateBy(x: tile.frame.minX, y: tile.frame.minY); ctx.clip(to: tile.bounds)
+                        tile.render(in: ctx); ctx.restoreGState()
+                    }
                 }
             }
+            label.contentScaleFactor = 2; label.setNeedsDisplay()
+            let over = (label.layer.sublayers ?? []).filter { !$0.isHidden }
+            over.forEach { $0.isHidden = true }
+            defer { over.forEach { $0.isHidden = false } }
             return try bitmap(size: label.bounds.size) { label.layer.render(in: $0) }
         }
 
-        private static func differingBytes(_ lhs: Data, _ rhs: Data) -> Int {
-            guard lhs.count == rhs.count else { return max(lhs.count, rhs.count) }
-            return zip(lhs, rhs).count(where: { $0 != $1 })
-        }
-
-        @Test
-        func `tiles of an animatable label show what its one backing store does`() throws {
+        @Test(arguments: [false, true])
+        func `tiles match a single backing store at rest and while streaming`(streaming: Bool) throws {
             let text = Self.string(paragraphs: 70)
-            let whole = Self.makeLabel(text, tiled: false)
-            let tiled = Self.makeLabel(text, tiled: true)
-            #expect(tiled.isDrawingInTiles)
-            #expect(!whole.isDrawingInTiles)
-            #expect(tiled.bounds.size == whole.bounds.size)
-            #expect(Self.tiles(of: tiled).count > 3)
-
-            let reference = try Self.wholeBitmap(whole)
-            #expect(reference.contains { $0 != 0 })
-            #expect(try Self.differingBytes(Self.tiledBitmap(tiled), reference) == 0)
-        }
-
-        @Test
-        func `tiles leave out the text an animation is still bringing in`() throws {
-            let text = Self.string(paragraphs: 70)
-            let more = Self.string(paragraphs: 78)
-            let whole = Self.makeLabel(text, tiled: false)
-            let tiled = Self.makeLabel(text, tiled: true)
-
-            // The same streamed change in both: the new paragraphs start to fade in.
-            for label in [whole, tiled] {
-                label.attributedText = more
-                label.frame.size.height = label.sizeThatFits(CGSize(width: Self.width, height: .greatestFiniteMagnitude)).height
-                label.window?.frame.size.height = label.frame.height
-                label.window?.layoutIfNeeded()
-                label.layoutIfNeeded()
+            let whole = Self.tiledLabel(text, tiled: false), tiled = Self.tiledLabel(text, tiled: true)
+            if streaming {
+                let more = Self.string(paragraphs: 78)
+                [whole, tiled].forEach { Self.apply(more, to: $0) }
+                #expect(tiled.isAnimating == whole.isAnimating && tiled.animationRegion == whole.animationRegion)
+            } else {
+                #expect(tiled.isDrawingInTiles && !whole.isDrawingInTiles && Self.tiles(of: tiled).count > 3)
             }
-            #expect(tiled.isAnimating == whole.isAnimating)
-            #expect(tiled.animationRegion == whole.animationRegion)
             #expect(tiled.bounds.size == whole.bounds.size)
-            // In flight or not, the label's own drawing is the same either way: tiles
-            // skip exactly what one backing store skips.
-            #expect(try Self.differingBytes(Self.tiledBitmap(tiled), Self.wholeBitmap(whole)) == 0)
+            let reference = try Self.render(whole, tiled: false)
+            #expect(streaming || reference.contains { $0 != 0 })
+            #expect(try Self.render(tiled, tiled: true) == reference)
         }
     }
 

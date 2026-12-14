@@ -8,378 +8,168 @@ import CoreText
 @testable import Litext
 import Testing
 
-/// `TextLabel.Layout` and `TextLabel.Attachment` are the parts watchOS shares, so these
-/// tests cover the watchOS label's memory behaviour too.
-///
-/// Static storage in the module, audited for unbounded growth: `Layout.lastGeneration` (one
-/// `Int`), `TextLabelView.appliedCursor` (one `NSCursor`, AppKit), `menuOwnerIdentifier`
-/// (one `UUID`, UIKit), and constants. Nothing caches framesetters, frames or lines globally.
 @MainActor
 @Suite("Layout lifetime", .tags(.memory))
 struct LitextLayoutLifetimeTests {
-    private func bitmapContext(_ size: CGSize) -> CGContext? {
-        CGContext(
-            data: nil,
-            width: max(1, Int(size.width.rounded(.up))),
-            height: max(1, Int(size.height.rounded(.up))),
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
-        )
-    }
-
-    /// Runs every pass a host runs: measure, lay out, extract regions, draw, query.
     private func exercise(_ layout: TextLabel.Layout, width: CGFloat = 240) {
         let size = layout.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         layout.containerSize = CGSize(width: width, height: size.height)
         layout.updateHighlightRegions()
-        if let context = bitmapContext(layout.containerSize) {
-            layout.draw(in: context)
-        }
-        _ = layout.layoutRuns(matching: .link)
-        _ = layout.rects(for: NSRange(location: 0, length: 4))
+        layout.draw(in: makeBitmapContext(width: max(1, Int(size.width.rounded(.up))), height: max(1, Int(size.height.rounded(.up))), alphaInfo: .premultipliedLast))
+        _ = layout.layoutRuns(matching: .link); _ = layout.rects(for: NSRange(location: 0, length: 4))
     }
 
-    // MARK: - Layout
-
-    @Test
-    func `A layout deallocates together with its framesetter and lines`() throws {
-        weak var weakLayout: TextLabel.Layout?
-        weak var weakFramesetter: CTFramesetter?
-        weak var weakLine: CTLine?
+    @Test func `layouts, framesetters, lines, attachments, and highlight regions deallocate`() throws {
+        var wl: WeakBox<TextLabel.Layout>?, wf: WeakBox<CTFramesetter>?, wn: WeakBox<CTLine>?
         try autoreleasepool {
-            let text = uniqueText(length: 300)
-            appendLink(to: text)
-            let layout = TextLabel.Layout(attributedString: text)
-            exercise(layout)
-            weakLayout = layout
-            weakFramesetter = try layoutFramesetter(layout)
-            weakLine = try #require(layoutLines(layout).first)
+            let text = uniqueText(length: 300); appendLink(to: text)
+            let layout = TextLabel.Layout(attributedString: text); exercise(layout)
+            wl = WeakBox(layout); wf = try WeakBox(layoutFramesetter(layout)); wn = try WeakBox(#require(layoutLines(layout).first))
         }
-        #expect(weakLayout == nil)
-        #expect(weakFramesetter == nil)
-        #expect(weakLine == nil)
-    }
+        #expect(wl?.value == nil && wf?.value == nil && wn?.value == nil)
 
-    @Test
-    func `Rebuilding a layout releases each previous framesetter`() throws {
-        let layout = TextLabel.Layout(attributedString: uniqueText(length: 200))
-        exercise(layout)
-        var oldFramesetters: [WeakBox<CTFramesetter>] = []
+        let rebuilt = TextLabel.Layout(attributedString: uniqueText(length: 200)); exercise(rebuilt)
+        var oldFS: [WeakBox<CTFramesetter>] = []
         for _ in 0 ..< 100 {
-            try autoreleasepool {
-                try oldFramesetters.append(WeakBox(layoutFramesetter(layout)))
-                layout.invalidateLayout()
-            }
+            try autoreleasepool { try oldFS.append(WeakBox(layoutFramesetter(rebuilt))); rebuilt.invalidateLayout() }
         }
-        #expect(oldFramesetters.allSatisfy { $0.value == nil })
-        // Only the live framesetter remains.
-        let current = try layoutFramesetter(layout)
-        #expect(oldFramesetters.allSatisfy { $0.value !== current })
-    }
+        let current = try layoutFramesetter(rebuilt)
+        #expect(oldFS.allSatisfy { $0.value == nil && $0.value !== current })
 
-    @Test
-    func `Many short-lived layouts leave no framesetter or layout behind`() throws {
-        var layouts: [WeakBox<TextLabel.Layout>] = []
-        var framesetters: [WeakBox<CTFramesetter>] = []
+        var layouts: [WeakBox<TextLabel.Layout>] = [], framesetters: [WeakBox<CTFramesetter>] = []
         try autoreleasepool {
             for _ in 0 ..< 200 {
-                let text = uniqueText(length: 120)
-                appendLink(to: text)
-                let layout = TextLabel.Layout(attributedString: text)
-                exercise(layout, width: CGFloat.random(in: 80 ... 400))
-                layouts.append(WeakBox(layout))
-                try framesetters.append(WeakBox(layoutFramesetter(layout)))
+                let text = uniqueText(length: 120); appendLink(to: text)
+                let l = TextLabel.Layout(attributedString: text); exercise(l, width: .random(in: 80 ... 400))
+                layouts.append(WeakBox(l)); try framesetters.append(WeakBox(layoutFramesetter(l)))
             }
         }
-        #expect(layouts.allSatisfy { $0.value == nil })
-        #expect(framesetters.allSatisfy { $0.value == nil })
-    }
+        #expect(layouts.allSatisfy { $0.value == nil } && framesetters.allSatisfy { $0.value == nil })
 
-    @Test
-    func `A layout with attachments deallocates, and so do its attachments`() {
-        weak var weakLayout: TextLabel.Layout?
-        weak var weakAttachment: TextLabel.Attachment?
+        var wa: WeakBox<TextLabel.Attachment>?, wal: WeakBox<TextLabel.Layout>?
         autoreleasepool {
-            let attachment = TextLabel.Attachment(size: CGSize(width: 30, height: 20))
-            let text = uniqueText()
-            appendAttachment(to: text, attachment)
-            let layout = TextLabel.Layout(attributedString: text)
-            exercise(layout)
-            #expect(layout.highlightRegions.contains { $0.kind == .attachment })
-            weakLayout = layout
-            weakAttachment = attachment
+            let att = TextLabel.Attachment(size: CGSize(width: 30, height: 20)), text = uniqueText(); appendAttachment(to: text, att)
+            let l = TextLabel.Layout(attributedString: text); exercise(l)
+            #expect(l.highlightRegions.contains { $0.kind == .attachment })
+            wal = WeakBox(l); wa = WeakBox(att)
         }
-        #expect(weakLayout == nil)
-        // CoreText keeps the last typeset string's attributes, which name the attachment.
-        evictCoreTextLastTypesetAttributes()
-        #expect(weakAttachment == nil)
-    }
+        #expect(wal?.value == nil); evictCoreTextLastTypesetAttributes(); #expect(wa?.value == nil)
 
-    @Test
-    func `Highlight regions outlive their layout without keeping it alive`() {
-        weak var weakLayout: TextLabel.Layout?
-        var regions: [TextLabel.HighlightRegion] = []
+        var regions: [TextLabel.HighlightRegion] = [], wreg: WeakBox<TextLabel.Layout>?
         autoreleasepool {
-            let text = uniqueText()
-            appendLink(to: text)
-            let layout = TextLabel.Layout(attributedString: text)
-            exercise(layout)
-            regions = layout.highlightRegions
-            weakLayout = layout
+            let text = uniqueText(); appendLink(to: text)
+            let l = TextLabel.Layout(attributedString: text); exercise(l); regions = l.highlightRegions; wreg = WeakBox(l)
         }
-        #expect(!regions.isEmpty)
-        #expect(weakLayout == nil)
+        #expect(!regions.isEmpty && wreg?.value == nil)
     }
 
-    // MARK: - Measurement cache
-
-    @Test
-    func `Measuring at 1,000 widths keeps the measurement cache capped`() throws {
+    @Test func `measurement cache stays capped across 1,000 widths`() throws {
         let layout = TextLabel.Layout(attributedString: uniqueText(length: 400))
-        for index in 0 ..< 1000 {
-            _ = layout.sizeThatFits(CGSize(width: 100 + CGFloat(index) * 0.5, height: .greatestFiniteMagnitude))
-            _ = layout.sizeThatFits(CGSize(width: 100 + CGFloat(index) * 0.5, height: 10 + CGFloat(index)))
+        for i in 0 ..< 1000 {
+            _ = layout.sizeThatFits(CGSize(width: 100 + CGFloat(i) * 0.5, height: .greatestFiniteMagnitude))
+            _ = layout.sizeThatFits(CGSize(width: 100 + CGFloat(i) * 0.5, height: 10 + CGFloat(i)))
         }
-        #expect(try measurementHistoryCount(layout) <= 4)
-        #expect(try measurementHistoryCount(layout) > 0)
-    }
+        let count = try measurementHistoryCount(layout)
+        #expect(count > 0 && count <= 4)
 
-    #if !os(watchOS)
-        @Test
-        func `A label measured at 1,000 widths keeps its layout's measurement cache capped`() throws {
+        #if !os(watchOS)
             let label = makeLaidOutTestLabel(uniqueText(length: 400))
-            for index in 0 ..< 1000 {
-                label.preferredMaxLayoutWidth = 100 + CGFloat(index)
-                _ = label.intrinsicContentSize
-                if index.isMultiple(of: 10) {
-                    label.frame.size.width = 100 + CGFloat(index)
-                    performLayoutPass(label)
+            for i in 0 ..< 1000 {
+                label.preferredMaxLayoutWidth = 100 + CGFloat(i); _ = label.intrinsicContentSize
+                if i.isMultiple(of: 10) {
+                    label.frame.size.width = 100 + CGFloat(i); performLayoutPass(label)
                 }
             }
             #expect(try measurementHistoryCount(label.textLayout) <= 4)
-        }
-    #endif
-
-    // MARK: - Attachments
-
-    private final class ComputedAttachment: TextLabel.Attachment {
-        var width: CGFloat = 10
-
-        override var size: CGSize {
-            get { CGSize(width: width, height: 12) }
-            set { _ = newValue }
-        }
+        #endif
     }
 
-    @Test
-    func `An attachment subclass with a computed size is measured with its current size and deallocates`() throws {
-        weak var weakAttachment: ComputedAttachment?
+    @Test func `computed, shared, and off-main attachments maintain retain counts and deallocate`() async throws {
+        var weakComp: WeakBox<ComputedTestAttachment>?
         try autoreleasepool {
-            let attachment = ComputedAttachment()
-            let text = NSMutableAttributedString(attributedString: attachment.attributedString())
-            let layout = TextLabel.Layout(attributedString: text)
-            exercise(layout)
-            let firstWidth = try #require(layout.layoutRuns(matching: .litextAttachment).first).rect.width
-            #expect(firstWidth == 10)
-
-            attachment.width = 44
-            layout.invalidateLayout()
-            let secondWidth = try #require(layout.layoutRuns(matching: .litextAttachment).first).rect.width
-            #expect(secondWidth == 44)
-            weakAttachment = attachment
+            let att = ComputedTestAttachment(width: 10, height: 12), l = TextLabel.Layout(attributedString: att.attributedString())
+            exercise(l)
+            let firstRun = try #require(l.layoutRuns(matching: .litextAttachment).first)
+            #expect(firstRun.rect.width == 10)
+            att.dynamicSize.width = 44; l.invalidateLayout()
+            let secondRun = try #require(l.layoutRuns(matching: .litextAttachment).first)
+            #expect(secondRun.rect.width == 44)
+            weakComp = WeakBox(att)
         }
-        evictCoreTextLastTypesetAttributes()
-        #expect(weakAttachment == nil)
-    }
+        evictCoreTextLastTypesetAttributes(); #expect(weakComp?.value == nil)
 
-    @Test
-    func `One attachment shared by many strings and layouts survives them all and still measures`() throws {
-        let attachment = TextLabel.Attachment(size: CGSize(width: 21, height: 13))
-        let unretainedCount = try runMetricsRetainCount(attachment)
-        let delegate = attachment.runDelegate
-        // The run delegate holds the box: one retain, no more and no less.
-        #expect(try runMetricsRetainCount(attachment) == unretainedCount + 1)
+        let shared = TextLabel.Attachment(size: CGSize(width: 21, height: 13)), baseCount = try runMetricsRetainCount(shared), del = shared.runDelegate
+        #expect(try runMetricsRetainCount(shared) == baseCount + 1)
         autoreleasepool {
-            var layouts: [TextLabel.Layout] = []
-            for _ in 0 ..< 100 {
-                let text = uniqueText()
-                appendAttachment(to: text, attachment)
-                appendAttachment(to: text, attachment)
-                let layout = TextLabel.Layout(attributedString: text)
-                exercise(layout)
-                layouts.append(layout)
+            let ls = (0 ..< 100).map { _ -> TextLabel.Layout in
+                let t = uniqueText(); appendAttachment(to: t, shared); appendAttachment(to: t, shared)
+                let l = TextLabel.Layout(attributedString: t); exercise(l); return l
             }
-            for layout in layouts.shuffled() {
-                layout.invalidateLayout()
-            }
+            ls.shuffled().forEach { $0.invalidateLayout() }
         }
-        // Every run delegate CoreText created is released by now. An over-released metrics
-        // box would be gone, and reading the size would crash or return garbage.
-        #expect(attachment.runDelegate === delegate)
-        #expect(try runMetricsRetainCount(attachment) == unretainedCount + 1)
-        attachment.size = CGSize(width: 33, height: 17)
-        let layout = TextLabel.Layout(attributedString: attachment.attributedString())
-        exercise(layout)
-        let run = try #require(layout.layoutRuns(matching: .litextAttachment).first)
-        #expect(run.rect.width == 33)
-        #expect(abs(run.rect.height - 17) < 0.001)
-    }
+        #expect(try shared.runDelegate === del && runMetricsRetainCount(shared) == baseCount + 1)
+        shared.size = CGSize(width: 33, height: 17)
+        let check = TextLabel.Layout(attributedString: shared.attributedString()); exercise(check)
+        let run = try #require(check.layoutRuns(matching: .litextAttachment).first)
+        #expect(run.rect.width == 33 && abs(run.rect.height - 17) < 0.001)
 
-    /// Holds the only reference to a string, so another thread can drop it.
-    private final class StringHolder: @unchecked Sendable {
-        var string: NSAttributedString?
-
-        init(_ string: NSAttributedString) {
-            self.string = string
-        }
-    }
-
-    @Test
-    func `A string holding the last reference to an attachment can be measured and released off the main thread`() async {
-        // A cache of rendered strings may be cleared on a background queue, for instance
-        // under memory pressure. The run delegate's callbacks then run on that queue, and
-        // must not insist on the main actor the attachment belongs to.
-        let holder = autoreleasepool {
-            let attachment = TextLabel.Attachment(size: CGSize(width: 21, height: 13))
-            return StringHolder(attachment.attributedString())
-        }
+        let holder = autoreleasepool { Locked<NSAttributedString?>(TextLabel.Attachment(size: CGSize(width: 21, height: 13)).attributedString()) }
         let width = await Task.detached {
-            let width = autoreleasepool {
-                guard let string = holder.string else { return 0.0 }
-                let line = CTLineCreateWithAttributedString(string)
-                return CTLineGetTypographicBounds(line, nil, nil, nil)
-            }
-            autoreleasepool {
-                holder.string = nil
-            }
-            return width
+            let w = autoreleasepool { holder.withLock { $0 }.map { CTLineGetTypographicBounds(CTLineCreateWithAttributedString($0), nil, nil, nil) } ?? 0.0 }
+            autoreleasepool { _ = holder.take() }
+            return w
         }.value
-        #expect(width == 21)
-        #expect(holder.string == nil)
+        #expect(width == 21 && holder.withLock { $0 } == nil)
     }
 }
 
 #if !os(watchOS)
-
     @MainActor
     @Suite("Attachment lifetime in labels", .tags(.memory))
     struct LitextAttachmentLifetimeTests {
-        @Test
-        func `An attachment removed from the text has its view removed from the label`() {
-            let view = PlatformView()
-            let attachment = TextLabel.Attachment(size: CGSize(width: 20, height: 20), view: view)
-            let text = uniqueText()
-            appendAttachment(to: text, attachment)
-            let label = makeLaidOutTestLabel(text)
-            #expect(view.superview === label)
-            #expect(label.attachmentViews.contains(view))
-
-            label.attributedText = uniqueText()
-            performLayoutPass(label)
-            #expect(view.superview == nil)
-            #expect(label.attachmentViews.isEmpty)
-            #expect(!label.subviews.contains(view))
+        private func textWith(_ attachment: TextLabel.Attachment, link: Bool = false) -> NSAttributedString {
+            let text = uniqueText(); appendAttachment(to: text, attachment); if link {
+                appendLink(to: text)
+            }; return text
         }
 
-        @Test
-        func `An attachment the host keeps stays alive and works when added again`() async throws {
-            let view = PlatformView()
-            let attachment = TextLabel.Attachment(size: CGSize(width: 26, height: 18), view: view)
-            func text() -> NSAttributedString {
-                let text = uniqueText()
-                appendAttachment(to: text, attachment)
-                return text
+        @Test func `attachment view ownership across removal, reuse, and sharing`() async throws {
+            let v1 = PlatformView(), a1 = TextLabel.Attachment(size: CGSize(width: 26, height: 18), view: v1)
+            let weakFirst = autoreleasepool { () -> WeakBox<TextLabelView> in
+                let l = makeLaidOutTestLabel(textWith(a1))
+                #expect(v1.superview === l && l.attachmentViews.contains(v1))
+                l.attributedText = uniqueText(); performLayoutPass(l)
+                #expect(v1.superview == nil && l.attachmentViews.isEmpty && !l.subviews.contains(v1))
+                l.attributedText = textWith(a1); performLayoutPass(l)
+                #expect(v1.superview === l && v1.frame.size == CGSize(width: 26, height: 18))
+                return WeakBox(l)
             }
-
-            weak var weakFirstLabel: TextLabelView?
-            autoreleasepool {
-                let label = makeLaidOutTestLabel(text())
-                label.attributedText = uniqueText()
-                performLayoutPass(label)
-                #expect(view.superview == nil)
-
-                // Back in the same label.
-                label.attributedText = text()
-                performLayoutPass(label)
-                #expect(view.superview === label)
-                #expect(view.frame.size == CGSize(width: 26, height: 18))
-                weakFirstLabel = label
-            }
-            #expect(weakFirstLabel == nil)
-            #expect(view.superview == nil)
-
-            // And in a new label once the first one is gone.
-            await yieldToMainActor()
-            let label = makeLaidOutTestLabel(text())
-            #expect(view.superview === label)
-            #expect(view.frame.size == CGSize(width: 26, height: 18))
-            let region = try #require(label.highlightRegions.first { $0.kind == .attachment })
-            #expect(region.attributes[.litextAttachment] as? TextLabel.Attachment === attachment)
-        }
-
-        @Test
-        func `One attachment shared by 100 labels survives them all and can be reused`() async throws {
-            let view = PlatformView()
-            let attachment = TextLabel.Attachment(size: CGSize(width: 19, height: 15), view: view)
-            let unretainedCount = try runMetricsRetainCount(attachment)
-            var weakLabels: [WeakBox<TextLabelView>] = []
-            autoreleasepool {
-                var labels: [TextLabelView] = []
-                for index in 0 ..< 100 {
-                    let text = uniqueText()
-                    appendAttachment(to: text, attachment)
-                    if index.isMultiple(of: 2) {
-                        appendLink(to: text)
-                    }
-                    let label = makeLaidOutTestLabel(text)
-                    render(label)
-                    labels.append(label)
-                }
-                // A view has one superview: the label laid out last owns it.
-                #expect(view.superview === labels.last)
-                for label in labels.shuffled() {
-                    label.reloadTextLayout()
-                    performLayoutPass(label)
-                }
-                weakLabels = labels.map(WeakBox.init)
-            }
-            #expect(weakLabels.allSatisfy { $0.value == nil })
-            #expect(view.superview == nil)
-            // Neither over-released nor leaked by 100 labels: the cached run delegate's one.
-            #expect(try runMetricsRetainCount(attachment) == unretainedCount + 1)
+            #expect(weakFirst.value == nil && v1.superview == nil)
 
             await yieldToMainActor()
-            attachment.size = CGSize(width: 31, height: 15)
-            let text = uniqueText()
-            appendAttachment(to: text, attachment)
-            let label = makeLaidOutTestLabel(text)
-            render(label)
-            #expect(view.superview === label)
-            #expect(view.frame.width == 31)
-            let run = try #require(label.layoutRuns(matching: .litextAttachment).first)
-            #expect(run.rect.width == 31)
-        }
+            let reused = makeLaidOutTestLabel(textWith(a1))
+            #expect(v1.superview === reused && v1.frame.size == CGSize(width: 26, height: 18))
+            #expect(try #require(reused.highlightRegions.first { $0.kind == .attachment }).attributes[.litextAttachment] as? TextLabel.Attachment === a1)
 
-        @Test
-        func `A label that drops a shared attachment leaves its view in the label that shows it`() {
-            let view = PlatformView()
-            let attachment = TextLabel.Attachment(size: CGSize(width: 20, height: 20), view: view)
-            func text() -> NSAttributedString {
-                let text = uniqueText()
-                appendAttachment(to: text, attachment)
-                return text
+            // Dropping a shared attachment leaves its view in the other label.
+            let second = makeLaidOutTestLabel(textWith(a1))
+            #expect(v1.superview === second)
+            reused.attributedText = uniqueText(); performLayoutPass(reused)
+            #expect(v1.superview === second && second.attachmentViews.contains(v1))
+
+            // 100 labels sharing one attachment.
+            let v2 = PlatformView(), a2 = TextLabel.Attachment(size: CGSize(width: 19, height: 15), view: v2), base = try runMetricsRetainCount(a2)
+            let weakLabels = autoreleasepool {
+                let ls = (0 ..< 100).map { i -> TextLabelView in let l = makeLaidOutTestLabel(textWith(a2, link: i.isMultiple(of: 2))); render(l); return l }
+                #expect(v2.superview === ls.last)
+                ls.shuffled().forEach { $0.reloadTextLayout(); performLayoutPass($0) }
+                return ls.map(WeakBox.init)
             }
-            let first = makeLaidOutTestLabel(text())
-            let second = makeLaidOutTestLabel(text())
-            #expect(view.superview === second)
-
-            first.attributedText = uniqueText()
-            performLayoutPass(first)
-            #expect(view.superview === second)
-            #expect(second.attachmentViews.contains(view))
+            #expect(try weakLabels.allSatisfy { $0.value == nil } && v2.superview == nil && runMetricsRetainCount(a2) == base + 1)
+            await yieldToMainActor()
+            a2.size = CGSize(width: 31, height: 15)
+            let final = makeLaidOutTestLabel(textWith(a2)); render(final)
+            #expect(try v2.superview === final && v2.frame.width == 31 && (#require(final.layoutRuns(matching: .litextAttachment).first).rect.width) == 31)
         }
     }
-
-#endif // !os(watchOS)
+#endif
