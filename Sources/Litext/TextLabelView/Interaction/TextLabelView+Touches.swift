@@ -37,7 +37,7 @@
 
         #if !os(tvOS)
             override open func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-                if isUserInteractionEnabled, !isHidden, alpha > 0.01, bounds.contains(point) {
+                if event?.type != .hover, isUserInteractionEnabled, !isHidden, alpha > 0.01, bounds.contains(point) {
                     installDeferredInteractions()
                 }
                 return super.hitTest(point, with: event)
