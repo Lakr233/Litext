@@ -143,6 +143,36 @@
             proxy.selectedTextRange = TextLabelTextRange(NSRange(location: 0, length: 5))
             #expect(label.selectionRange == NSRange(location: 0, length: 5))
         }
+
+        @Test func `hover hitTest skips deferred proxy installation and reentrant insertion installs once`() {
+            guard #available(iOS 16.0, macCatalyst 16.0, *) else { return }
+            final class HoverEvent: UIEvent {
+                override var type: UIEvent.EventType {
+                    .hover
+                }
+            }
+            let hoverLabel = makeLaidOutTestLabel(testText("Hover target"), size: CGSize(width: 300, height: 80), selectable: true)
+            _ = hoverLabel.hitTest(CGPoint(x: 10, y: 10), with: HoverEvent())
+            #expect(hoverLabel.existingInputProxy == nil && !hoverLabel.subviews.contains { $0 is TextLabelInputProxy })
+
+            final class ReentrantLabel: TextLabelView {
+                var insertCount = 0
+                override func insertSubview(_ view: UIView, at index: Int) {
+                    insertCount += 1
+                    super.insertSubview(view, at: index)
+                    if insertCount < 5 {
+                        _ = hitTest(CGPoint(x: 10, y: 10), with: nil)
+                    }
+                }
+            }
+            let reentrant = ReentrantLabel(frame: CGRect(x: 0, y: 0, width: 300, height: 80))
+            reentrant.attributedText = testText("Hello brave new world")
+            reentrant.isSelectable = true
+            reentrant.layoutIfNeeded()
+            _ = reentrant.hitTest(CGPoint(x: 10, y: 10), with: nil)
+            #expect(reentrant.insertCount == 1)
+            #expect(reentrant.subviews.count { $0 is TextLabelInputProxy } == 1)
+        }
     }
 
 #endif
