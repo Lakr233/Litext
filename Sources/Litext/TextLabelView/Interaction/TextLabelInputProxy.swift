@@ -417,9 +417,12 @@
             if inputProxyStorage == nil, isSelectable {
                 let proxy = TextLabelInputProxy(label: self)
                 proxy.frame = bounds
+                // Store before inserting so a synchronous re-entrant hit-test
+                // during UIHoverEvent delivery (iPadOS 27+) sees the proxy and
+                // does not recurse until stack overflow.
+                inputProxyStorage = proxy
                 // Under attachment views and selection handles.
                 insertSubview(proxy, at: 0)
-                inputProxyStorage = proxy
             }
             return existingInputProxy
         }
